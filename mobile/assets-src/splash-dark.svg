@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2732 2732" width="2732" height="2732">
+  <!-- App mark: a crescent moon in bengara red (#8B3A1F, the app's heavy-flow
+       shade) on the sakura bud-blush (#F4CDC4) from the app's palette, with a
+       small Edo-navy dot (#1A2B4A), the colour the app uses for ovulation. -->
+  <rect width="2732" height="2732" fill="#1A1010"/>
+  <g transform="translate(1366.0 1366.0) scale(0.7) translate(-512 -512)">
+  <defs>
+    <mask id="crescent">
+      <rect x="-1000" y="-1000" width="3000" height="3000" fill="#fff"/>
+      <circle cx="640" cy="440" r="250" fill="#000"/>
+    </mask>
+  </defs>
+  <circle cx="500" cy="512" r="300" fill="#D8704A" mask="url(#crescent)"/>
+  <circle cx="760" cy="300" r="36" fill="#6A8AAA"/>
+  </g>
+</svg>

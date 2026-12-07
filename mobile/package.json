@@ -1,0 +1,26 @@
+{
+  "name": "lunar-pad-mobile",
+  "version": "1.0.0",
+  "description": "Native iOS and Android shell for the Lunar web app, sold as Lunar Pad",
+  "scripts": {
+    "sync:web": "node sync-web.mjs",
+    "sync": "node sync-web.mjs && cap sync && node register-ios-plugins.mjs",
+    "open:ios": "cap open ios",
+    "open:android": "cap open android",
+    "register:ios": "node register-ios-plugins.mjs"
+  },
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "@capacitor/android": "^9.1.0",
+    "@capacitor/cli": "^9.1.0",
+    "@capacitor/core": "^9.1.0",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/ios": "^9.1.0",
+    "@capacitor/share": "^9.0.2",
+    "@capacitor/status-bar": "^9.0.2"
+  },
+  "devDependencies": {
+    "@capacitor/assets": "^4.0.0"
+  }
+}
