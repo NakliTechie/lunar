@@ -3,4 +3,8 @@
 !README.md
 !LICENSE
 !.gitignore
+!privacy.html
 !PRIVACY.md
+# The native iOS and Android shells; mobile/.gitignore keeps build output out.
+!mobile/
+!mobile/**

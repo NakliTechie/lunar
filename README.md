@@ -4,16 +4,6 @@ A menstrual cycle tracker that runs only on your device.
 
 **No account. No server. No analytics. No company database holds your cycle data — because there is no company database. If someone asks us for your data, there is nothing to give them.**
 
-## Status
-
-**Pre-launch.** The code is functionally complete (Phase 1–5 of the internal spec) and end-to-end walkthrough-tested. Before a recommended public launch, several review gates need human attention:
-
-- First-run copy reviewed by at least three people who actually use period trackers, including at least one trans or non-binary user and at least one person in a restrictive legal context.
-- Security-literate review of the Web Crypto implementation.
-- Cross-browser verification on mobile Safari, mobile Chrome, desktop Firefox, desktop Chrome, and desktop Safari.
-
-The code works. The reviews matter. Do not rely on this as a primary cycle tracker until those reviews are complete.
-
 ## What this app does
 
 It stores the days you log, predicts your next period from your own past cycles, and shows you patterns in your symptoms and moods. Calendar view, stats, import from Apple Health / Flo / Clue, encrypted backups, printable clinician summary.

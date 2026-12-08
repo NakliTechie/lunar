@@ -1,0 +1,23 @@
+{
+  "appId": "com.naklitechie.lunarpad",
+  "appName": "Lunar Pad",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https",
+    "iosScheme": "capacitor",
+    "hostname": "lunar.naklitechie.com"
+  },
+  "ios": {
+    "contentInset": "never"
+  },
+  "android": {
+    "allowMixedContent": false
+  },
+  "plugins": {
+    "StatusBar": {
+      "overlaysWebView": false,
+      "style": "LIGHT",
+      "backgroundColor": "#fdf6f4"
+    }
+  }
+}
