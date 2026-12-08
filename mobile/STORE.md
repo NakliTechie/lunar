@@ -7,15 +7,15 @@ in-app purchases and no subscription.
 
 | Piece | State |
 |---|---|
-| iOS app | Release archive exported and signed for the App Store: `App.ipa`, version 1.0, build 1, bundle ID `com.naklitechie.lunarpad`, profile "Lunar Pad App Store", certificate "Apple Distribution". Outputs in `/Volumes/Models2/build/lunarpad/`. |
+| iOS app | Release archive exported and signed for the App Store: `App.ipa`, version 1.0, build 1, bundle ID `com.naklitechie.lunarpad`, profile "Lunar Pad App Store", certificate "Apple Distribution". Outputs in `$BUILD_DIR/`. |
 | App Store | App record 6844225525 "Lunar Pad". Build 1 uploaded and attached. Listing, Health & Fitness category, age rating (medical information infrequent/mild), $1.99 price, availability (all territories except China), screenshots and review notes are set by API. Support URL is the GitHub repo until `lunar.naklitechie.com` is live. App Privacy "Data Not Collected" published; declared not a regulated medical device (App Compliance). Submitted 8 Dec 2026; state Waiting for Review. |
 | Play Store | Closed testing track "Alpha", release 1 (1.0), $1.99, Health & fitness, approved 8 Dec 2026. Health declaration: period tracking only. 0 testers; production needs 12 testers for 14 days. |
-| Android app | Signed release bundle `lunarpad-1.0-1.aab`, version 1 (1.0). Upload key `~/Code/infra/secrets/lunarpad-android.keystore`, alias `upload`, password in the `.password` file beside it. |
+| Android app | Signed release bundle `lunarpad-1.0-1.aab`, version 1 (1.0). Upload key `$SECRETS_DIR/lunarpad-android.keystore`, alias `upload`, password in the `.password` file beside it. |
 | Offline | The app makes no network requests. The Android app declares no permissions at all, not even INTERNET. |
 | Native parts | Encrypted backup and plaintext export go to the share sheet (Save to Files on iOS); backup restore and imports use the system file picker; the clinician summary goes to the system print sheet (AirPrint, Android printing, Save as PDF). |
 | Storage | IndexedDB under the fixed origin `capacitor://lunar.naklitechie.com` (iOS) and `https://lunar.naklitechie.com` (Android). Never change `server.hostname` or `iosScheme` in `capacitor.config.json`: users' data is keyed to that origin. |
 
-Commands:
+Commands (`BUILD_DIR` is a build folder outside the repo; `SECRETS_DIR` holds the upload key and is never committed):
 
 ```sh
 # Web copy and native projects
@@ -23,21 +23,21 @@ cd mobile && npm run sync
 
 # iOS archive and export (signing is set on the App target's Release config)
 cd ios/App && xcodebuild -project App.xcodeproj -scheme App -configuration Release \
-  -destination 'generic/platform=iOS' -derivedDataPath /Volumes/Models2/build/lunarpad/ios-release-dd \
-  -archivePath /Volumes/Models2/build/lunarpad/LunarPad.xcarchive archive
-xcodebuild -exportArchive -archivePath /Volumes/Models2/build/lunarpad/LunarPad.xcarchive \
-  -exportOptionsPlist /Volumes/Models2/build/lunarpad/ExportOptions.plist \
-  -exportPath /Volumes/Models2/build/lunarpad/export
+  -destination 'generic/platform=iOS' -derivedDataPath $BUILD_DIR/ios-release-dd \
+  -archivePath $BUILD_DIR/LunarPad.xcarchive archive
+xcodebuild -exportArchive -archivePath $BUILD_DIR/LunarPad.xcarchive \
+  -exportOptionsPlist $BUILD_DIR/ExportOptions.plist \
+  -exportPath $BUILD_DIR/export
 
 # iOS upload, once the App Store Connect record exists
-source ~/Code/infra/secrets/apple-personal/apple-personal.env
-xcrun altool --upload-app -f /Volumes/Models2/build/lunarpad/export/App.ipa -t ios \
+source $APPLE_API_ENV   # defines ASC_KEY_ID and ASC_ISSUER_ID
+xcrun altool --upload-app -f $BUILD_DIR/export/App.ipa -t ios \
   --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
 
 # Android signed bundle
 . ./android-env.sh && cd android && \
-  LP_UPLOAD_KEYSTORE=~/Code/infra/secrets/lunarpad-android.keystore \
-  LP_UPLOAD_PASSWORD_FILE=~/Code/infra/secrets/lunarpad-android.password ./gradlew bundleRelease
+  LP_UPLOAD_KEYSTORE=$SECRETS_DIR/lunarpad-android.keystore \
+  LP_UPLOAD_PASSWORD_FILE=$SECRETS_DIR/lunarpad-android.password ./gradlew bundleRelease
 ```
 
 Each new store build needs a higher build number: `CURRENT_PROJECT_VERSION` in the Xcode project
@@ -45,7 +45,7 @@ and `versionCode` in `android/app/build.gradle`.
 
 ## Pre-launch review gates
 
-On 8 December 2026 Chirag chose to ship without the three pre-launch reviews (first-run copy, Web Crypto
+On 8 December 2026 the owner chose to ship without the three pre-launch reviews (first-run copy, Web Crypto
 implementation, cross-browser checks) and removed the pre-launch status from the README.
 
 ## Listing copy
