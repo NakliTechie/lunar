@@ -43,20 +43,10 @@ xcrun altool --upload-app -f /Volumes/Models2/build/lunarpad/export/App.ipa -t i
 Each new store build needs a higher build number: `CURRENT_PROJECT_VERSION` in the Xcode project
 and `versionCode` in `android/app/build.gradle`.
 
-## Open risk: the pre-launch review gates
+## Pre-launch review gates
 
-The README marks Lunar as pre-launch and names three reviews that have not happened. Selling it in
-the stores before they are done means selling a cycle tracker that its own README says not to rely
-on yet:
-
-1. First-run copy reviewed by at least three people who use period trackers, including at least one
-   trans or non-binary user and at least one person in a restrictive legal context.
-2. A security-literate review of the Web Crypto implementation.
-3. Cross-browser verification on mobile Safari, mobile Chrome, desktop Firefox, desktop Chrome and
-   desktop Safari. The native web views (WKWebView on iOS, Android System WebView) now matter more
-   than the desktop browsers.
-
-Decide whether to clear these before submitting, or to submit and change the README.
+On 8 December 2026 Chirag chose to ship without the three pre-launch reviews (first-run copy, Web Crypto
+implementation, cross-browser checks) and removed the pre-launch status from the README.
 
 ## Listing copy
 
