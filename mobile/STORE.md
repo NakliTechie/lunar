@@ -8,7 +8,7 @@ in-app purchases and no subscription.
 | Piece | State |
 |---|---|
 | iOS app | Release archive exported and signed for the App Store: `App.ipa`, version 1.0, build 1, bundle ID `com.naklitechie.lunarpad`, profile "Lunar Pad App Store", certificate "Apple Distribution". Outputs in `/Volumes/Models2/build/lunarpad/`. |
-| App Store | App record 6844225525 "Lunar Pad". Build 1 uploaded and attached. Listing, Health & Fitness category, age rating (medical information infrequent/mild), $1.99 price, availability (all territories except China), screenshots and review notes are set by API. Support URL is the GitHub repo until `lunar.naklitechie.com` is live. Not submitted: App Privacy answers ("Data Not Collected") must be published in the web UI first. |
+| App Store | App record 6844225525 "Lunar Pad". Build 1 uploaded and attached. Listing, Health & Fitness category, age rating (medical information infrequent/mild), $1.99 price, availability (all territories except China), screenshots and review notes are set by API. Support URL is the GitHub repo until `lunar.naklitechie.com` is live. App Privacy "Data Not Collected" published; declared not a regulated medical device (App Compliance). Submitted 8 Dec 2026; state Waiting for Review. |
 | Play Store | Closed testing track "Alpha", release 1 (1.0), $1.99, Health & fitness, approved 8 Dec 2026. Health declaration: period tracking only. 0 testers; production needs 12 testers for 14 days. |
 | Android app | Signed release bundle `lunarpad-1.0-1.aab`, version 1 (1.0). Upload key `~/Code/infra/secrets/lunarpad-android.keystore`, alias `upload`, password in the `.password` file beside it. |
 | Offline | The app makes no network requests. The Android app declares no permissions at all, not even INTERNET. |
