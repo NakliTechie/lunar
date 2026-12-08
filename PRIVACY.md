@@ -9,7 +9,7 @@ no advertising and no tracking. Nothing you log is sent to me or to anyone else.
 ## What the app stores, and where
 
 The days you log and your settings stay on your device, in the app's private storage, encrypted
-with AES-256-GCM under a key derived from your passphrase (PBKDF2-SHA256, 250,000 rounds) by your
+with AES-256-GCM under a key derived from your passphrase (PBKDF2-SHA256, 600,000 rounds) by your
 device's own cryptography. The passphrase is never stored. Without a passphrase the data is still
 scrambled on disk, but anyone who can open the app on your unlocked phone can read it. Deleting the
 app, or "Delete all data" in Settings, removes everything. A forgotten passphrase cannot be

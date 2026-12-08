@@ -247,21 +247,26 @@ body.theme-hc button { border-width: 2px; }
 // ============================================================================
 
 // ---------------------------------------------------------------------------
-// Crypto layer — PBKDF2-SHA256 250k iters, AES-GCM 256, random salt+IV per write
+// Crypto layer — PBKDF2-SHA256 600k iters (OWASP 2023 figure), AES-GCM 256,
+// random salt+IV per write. Each record stores its own iteration count;
+// records written before the count was stored used 250k.
 // ---------------------------------------------------------------------------
 const CRYPTO = {
-  ITERATIONS: 250_000,
+  ITERATIONS: 600_000,
+  LEGACY_ITERATIONS: 250_000,
   SALT_LEN: 16,
   IV_LEN: 12,
   NO_PASS_CONSTANT: 'lunar-no-passphrase-v1', // obfuscation only, not security
 
-  async deriveKey(passphrase, salt) {
+  iterationsOf(rec) { return (rec && rec.iterations) || this.LEGACY_ITERATIONS; },
+
+  async deriveKey(passphrase, salt, iterations = this.ITERATIONS) {
     const keyMat = await crypto.subtle.importKey(
       'raw', new TextEncoder().encode(passphrase),
       'PBKDF2', false, ['deriveKey']
     );
     return crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt, iterations: this.ITERATIONS, hash: 'SHA-256' },
+      { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
       keyMat,
       { name: 'AES-GCM', length: 256 },
       false, ['encrypt', 'decrypt']
@@ -282,6 +287,39 @@ const CRYPTO = {
 
   randomSalt() { return crypto.getRandomValues(new Uint8Array(this.SALT_LEN)); },
 };
+
+// Base64 for byte arrays of any size. Spreading a large array into
+// String.fromCharCode overflows the engine's argument limit (about 120 KB in
+// V8), so the bytes are converted in 32 KB chunks.
+function bytesToB64(u8) {
+  let s = '';
+  for (let i = 0; i < u8.length; i += 0x8000) {
+    s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  }
+  return btoa(s);
+}
+function b64ToBytes(b64) {
+  const s = atob(b64);
+  const u8 = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i);
+  return u8;
+}
+
+// Every vault plaintext is padded with trailing spaces (still valid JSON) to
+// a size bucket: 64 KB, then doubling. Both slots therefore have the same
+// ciphertext size unless one vault holds years more data than the other.
+const PAD_MIN = 64 * 1024;
+function padBucket(len) {
+  let b = PAD_MIN;
+  while (b < len) b *= 2;
+  return b;
+}
+// Sizes are UTF-8 bytes, because that is what gets encrypted.
+function padPlaintext(json, floor = 0) {
+  const bytes = new TextEncoder().encode(json).length;
+  const target = padBucket(Math.max(bytes, floor));
+  return json + ' '.repeat(target - bytes);
+}
 
 // ---------------------------------------------------------------------------
 // i18n — locales baked in; English is the only one shipping in v1.
@@ -310,10 +348,9 @@ const LOCALES = {
       tradeoff_title: 'The tradeoff',
       tradeoff_body: 'Because your data is only on this device, it is your responsibility to keep it. If you clear your browser, lose your phone, or forget your passphrase, the data is gone. Lunar includes encrypted export so you can back it up yourself.',
       pass_title: 'Passphrase',
-      pass_body: 'We strongly recommend setting one. It encrypts your data so that anyone with access to this device — a partner, a parent, a border agent, a repair technician — cannot read it without the passphrase. If you forget it, the data cannot be recovered. Not by you, not by us, not by anyone.',
+      pass_body: 'Recommended. It encrypts your data, so nobody who picks up this device can read it without the passphrase. If you forget it, nobody can recover the data, including us.',
       pass_placeholder: 'Choose a passphrase (6+ characters)',
       pass_confirm: 'Confirm passphrase',
-      pass_hint: 'Optional hint (stored unencrypted)',
       notmedical_title: 'Lunar is not a medical device',
       notmedical_body: 'It is a personal tracking tool. Predictions are estimates from your own past data. For health concerns, talk to a qualified healthcare provider.',
       err_short: 'Use at least 6 characters.',
@@ -322,6 +359,7 @@ const LOCALES = {
       btn_import: 'Import from another app',
       btn_nopass: 'Start without a passphrase',
       nopass_confirm: 'Continue without a passphrase? Anyone with this device will be able to read your data.',
+      btn_restore: 'Restore a backup',
       import_ready: 'Ready to import {n} days from {source}. Finish setup to apply.',
     },
     unlock: {
@@ -329,9 +367,8 @@ const LOCALES = {
       placeholder: 'Passphrase',
       btn: 'Unlock',
       err: 'Incorrect passphrase',
-      hint_prefix: 'Hint: {hint}',
+      working: 'Unlocking\u2026',
       restore: 'Restore from backup',
-      restore_confirm: 'Restore from a Lunar encrypted backup? This replaces any data on this device.',
     },
     nav: { today: 'Today', calendar: 'Calendar', stats: 'Stats', settings: 'Settings' },
     header: { cycle_day: 'Cycle day {n} · {date}' },
@@ -393,7 +430,14 @@ const LOCALES = {
       pass_set: 'Set a passphrase',
       tabtitle: 'Tab title',
       tabtitle_help: 'Shown in the browser tab. Pick something neutral if you share this device.',
-      session: 'Session',
+      session: 'Locking',
+      lock_after: 'Lock after',
+      lock_after_help: 'When Lunar has been in the background this long, it asks for your passphrase again.',
+      lock_0: 'Immediately',
+      lock_1: '1 minute',
+      lock_5: '5 minutes',
+      lock_15: '15 minutes',
+      lock_60: '1 hour',
       lock_now: 'Lock now',
       import_title: 'Import from another app',
       import_help: 'Import your history from Apple Health, Flo, or Clue. Files are parsed on this device — nothing is uploaded. Existing entries are preserved on conflict unless you choose to overwrite.',
@@ -437,9 +481,11 @@ const LOCALES = {
       warn: 'If you forget your passphrase, your data cannot be recovered.',
       new: 'New passphrase',
       confirm: 'Confirm new passphrase',
-      hint: 'Optional hint (stored unencrypted)',
       err_mismatch: 'Passphrases do not match.',
-      err_short: 'Use at least 6 characters, or leave blank for no passphrase.',
+      err_short: 'Use at least 6 characters.',
+      err_required: 'Enter a passphrase. A second vault needs both vaults to have one.',
+      err_taken: 'Choose a different passphrase.',
+      blank_removes: 'Leave both fields blank to remove the passphrase.',
       updated: 'Passphrase updated',
     },
     delete_modal: {
@@ -520,6 +566,7 @@ const LOCALES = {
       created: 'Decoy vault created',
       reset_done: 'Decoy vault reset',
       removed: 'Decoy vault removed',
+      needs_pass: 'Set a passphrase for this vault first.',
       remove_confirm: 'Remove the decoy vault from this device? The decoy data will be gone.',
     },
     import: {
@@ -544,15 +591,28 @@ const LOCALES = {
     },
     quickhide: {
       message: 'Tap to reveal.',
-      message_locked: 'Enter your passphrase to reveal.',
     },
     errors: {
       no_crypto: 'Your browser does not support Web Crypto on this URL. Serve the file over HTTPS or localhost.',
       corrupt_backup: 'Backup is corrupted',
       bad_backup: 'Could not read backup file',
       wrong_pass: 'Incorrect passphrase or corrupted backup.',
+      save_failed: 'Not saved. Your last change is not stored on this device. Try again; if it keeps failing, free up storage space.',
+      export_failed: 'The backup could not be created.',
+      unexpected: 'Something went wrong. Your saved data is unchanged.',
+    },
+    restore: {
+      title: 'Restore a backup',
+      replaces_vault: 'The backup replaces everything in the vault that is open now. Save a backup of it first if you may want it back.',
+      replaces_device: 'The backup replaces all Lunar data on this device.',
+      backup_first: 'Save a backup of the current data',
+      pass_note: 'Enter the passphrase that was set when this backup was made. After restoring, you unlock Lunar with that passphrase.',
+      pass_placeholder: 'Backup passphrase',
+      btn: 'Restore',
+      needs_pass: 'This backup has no passphrase, and this vault needs one. Restore it from the unlock screen instead.',
     },
     general: {
+      working: 'Working\u2026',
       not_medical: 'Estimate based on your past cycles. Not medical advice.',
       pred_not_medical: 'Predictions are estimates from your past cycles. Not medical advice.',
     },
@@ -613,9 +673,8 @@ const t = I18N.t.bind(I18N);
 // *not* a real vault hold random bytes of the same shape so they look the
 // same to any inspector.
 //
-// Hints are intentionally NOT stored on the record, because a hint on one
-// slot and none on another would reveal which is real. Hints live inside the
-// encrypted data and are only visible after unlock.
+// There is no passphrase hint: a hint stored in the clear would mark one slot
+// as different from the other.
 // ---------------------------------------------------------------------------
 const DB_NAME = 'lunar';
 const DB_STORE = 'vault';
@@ -646,59 +705,63 @@ async function dbGetKey(key) {
   });
 }
 
+// A write that the browser aborts (for example when storage is full) fires
+// onabort, not onerror, so both reject; otherwise the caller would wait for ever.
+// After every successful write the record is also handed to an optional
+// mirror (the packaged app keeps a copy in its own files; see native.js).
+function dbWrite(op) {
+  return openDB().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(DB_STORE, 'readwrite');
+    op(tx.objectStore(DB_STORE));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('write failed'));
+    tx.onabort = () => reject(tx.error || new Error('write aborted'));
+  }));
+}
+function mirror(method, ...args) {
+  try { window.lunarMirror?.[method]?.(...args); } catch (e) { /* the mirror is a second copy only */ }
+}
 async function dbPutKey(key, record) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(DB_STORE, 'readwrite');
-    tx.objectStore(DB_STORE).put(record, key);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  await dbWrite(store => store.put(record, key));
+  mirror('put', key, record);
 }
-
 async function dbDeleteKey(key) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(DB_STORE, 'readwrite');
-    tx.objectStore(DB_STORE).delete(key);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  await dbWrite(store => store.delete(key));
+  mirror('remove', key);
 }
-
 async function dbClear() {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(DB_STORE, 'readwrite');
-    tx.objectStore(DB_STORE).clear();
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  await dbWrite(store => store.clear());
+  mirror('clear');
 }
 
-// Create a "dummy" slot: random bytes that look like a well-formed record,
-// so that inspection of IndexedDB reveals two indistinguishable slots.
-// Nothing in the universe decrypts this — which is correct for a decoy-unused
-// slot; a coercer checking only one passphrase will succeed on one slot.
-function createDummySlot(approxPlaintextLen = 2048) {
-  const ciphertext = crypto.getRandomValues(new Uint8Array(approxPlaintextLen + 16));
+// crypto.getRandomValues fills at most 65,536 bytes per call.
+function randomBytes(n) {
+  const u8 = new Uint8Array(n);
+  for (let i = 0; i < n; i += 65536) crypto.getRandomValues(u8.subarray(i, Math.min(n, i + 65536)));
+  return u8;
+}
+
+// A "dummy" slot: random bytes shaped like a real record, with the same size,
+// passphrase flag and iteration count as the vault it sits beside. Nothing
+// decrypts it.
+function createDummySlot(plaintextBytes = PAD_MIN, hasPassphrase = true) {
   return {
     version: 1,
-    hasPassphrase: true, // matches a real slot — prevents a shape tell
-    salt: crypto.getRandomValues(new Uint8Array(CRYPTO.SALT_LEN)),
-    iv: crypto.getRandomValues(new Uint8Array(CRYPTO.IV_LEN)),
-    ciphertext,
+    iterations: CRYPTO.ITERATIONS,
+    hasPassphrase,
+    salt: randomBytes(CRYPTO.SALT_LEN),
+    iv: randomBytes(CRYPTO.IV_LEN),
+    ciphertext: randomBytes(plaintextBytes + 16),
   };
 }
 
-// Back-compat shim for the old single-record API. Returns the current primary
-// slot record (slot0 if slot0 exists, otherwise the only slot that does).
+// Returns the slot0 record (or the only slot that exists), migrating a
+// pre-slot 'main' record first.
 async function dbGet() {
-  // Legacy migration: if an old 'main' record exists, convert to two-slot.
   const legacy = await dbGetKey(DB_KEY_LEGACY);
   if (legacy) {
     await dbPutKey('slot0', legacy);
-    await dbPutKey('slot1', createDummySlot());
+    await dbPutKey('slot1', createDummySlot(legacy.ciphertext.length - 16, legacy.hasPassphrase));
     await dbDeleteKey(DB_KEY_LEGACY);
     return legacy;
   }
@@ -709,9 +772,6 @@ async function dbGet() {
   return null;
 }
 
-// Legacy single-slot put — used only by one import path; targets slot0.
-async function dbPut(record) { return dbPutKey('slot0', record); }
-
 // ---------------------------------------------------------------------------
 // Vault — wraps encrypt/decrypt of the app data blob
 // ---------------------------------------------------------------------------
@@ -720,228 +780,199 @@ const Vault = {
   hasPassphrase: false,
   data: null,
   activeSlot: null,     // 'slot0' | 'slot1' — which slot was unlocked
+  _chain: Promise.resolve(),
+
+  // Writes run one at a time, in call order, so an older snapshot can never
+  // land on disk after a newer one.
+  _enqueue(fn) {
+    const p = this._chain.then(fn, fn);
+    this._chain = p.catch(() => {});
+    return p;
+  },
+
+  otherSlot() { return this.activeSlot === 'slot0' ? 'slot1' : 'slot0'; },
+  isPrimary() { return !!this.data?.settings?._isPrimary; },
 
   async exists() {
-    // Any slot present = vault exists. Legacy 'main' also counts.
     if (await dbGetKey(DB_KEY_LEGACY)) return true;
     for (const k of DB_SLOTS) if (await dbGetKey(k)) return true;
     return false;
   },
 
-  async setup(passphrase, hint, initialData) {
+  // Each vault pads itself to at least the other slot's size, so when one
+  // vault grows into a larger bucket the other catches up the next time it is
+  // saved or opened.
+  async _otherSize() {
+    const other = await dbGetKey(this.otherSlot());
+    return other ? other.ciphertext.length - 16 : 0;
+  },
+
+  async _encryptRecord(key, salt, iterations, hasPassphrase, data, floor = 0) {
+    const plaintext = padPlaintext(JSON.stringify(data), floor);
+    const { iv, ciphertext } = await CRYPTO.encrypt(key, plaintext);
+    return { version: 1, iterations, hasPassphrase, salt, iv, ciphertext };
+  },
+
+  // With no second vault, the other slot holds random bytes. Keep them the
+  // same size, passphrase flag and iteration count as this vault's record.
+  async _syncDummy(rec) {
+    if (!this.isPrimary() || this.data.settings._hasDecoy) return;
+    const other = await dbGetKey(this.otherSlot());
+    if (other && other.ciphertext.length === rec.ciphertext.length &&
+        other.hasPassphrase === rec.hasPassphrase && other.iterations === rec.iterations) return;
+    await dbPutKey(this.otherSlot(), createDummySlot(rec.ciphertext.length - 16, rec.hasPassphrase));
+  },
+
+  async setup(passphrase, initialData) {
     const hasPass = passphrase.length > 0;
     const salt = CRYPTO.randomSalt();
-    const key = await CRYPTO.deriveKey(
-      hasPass ? passphrase : CRYPTO.NO_PASS_CONSTANT, salt
-    );
-    // Mark as primary in the encrypted blob.
+    const key = await CRYPTO.deriveKey(hasPass ? passphrase : CRYPTO.NO_PASS_CONSTANT, salt);
     initialData.settings._isPrimary = true;
-    const plaintext = JSON.stringify(initialData);
-    const { iv, ciphertext } = await CRYPTO.encrypt(key, plaintext);
-
-    // Slot 0 = primary, slot 1 = dummy of similar size.
-    await dbPutKey('slot0', {
-      version: 1,
-      hasPassphrase: hasPass,
-      salt, iv, ciphertext,
+    const rec = await this._encryptRecord(key, salt, CRYPTO.ITERATIONS, hasPass, initialData);
+    await this._enqueue(async () => {
+      await dbPutKey('slot0', rec);
+      await dbPutKey('slot1', createDummySlot(rec.ciphertext.length - 16, hasPass));
     });
-    await dbPutKey('slot1', createDummySlot(plaintext.length));
-
     this.key = key;
     this.hasPassphrase = hasPass;
     this.data = initialData;
     this.activeSlot = 'slot0';
-    this._persistSessionKey();
   },
 
   async _tryUnlockSlot(slotKey, passphrase) {
     const rec = await dbGetKey(slotKey);
     if (!rec) return null;
     const key = await CRYPTO.deriveKey(
-      rec.hasPassphrase ? passphrase : CRYPTO.NO_PASS_CONSTANT, rec.salt
+      rec.hasPassphrase ? passphrase : CRYPTO.NO_PASS_CONSTANT, rec.salt, CRYPTO.iterationsOf(rec)
     );
     try {
       const plain = await CRYPTO.decrypt(key, rec.iv, rec.ciphertext);
-      const parsed = JSON.parse(plain);
-      return { rec, key, data: parsed };
+      return { rec, key, data: JSON.parse(plain) };
     } catch (e) {
       return null;
     }
   },
 
-  async unlock(passphrase) {
-    // Legacy migration trigger
-    const legacy = await dbGetKey(DB_KEY_LEGACY);
-    if (legacy) await dbGet();
+  async _open(slotKey, res, passphrase) {
+    this.key = res.key;
+    this.data = res.data;
+    this.hasPassphrase = res.rec.hasPassphrase;
+    this.activeSlot = slotKey;
+    // Records from before the iteration count was raised are re-keyed now,
+    // while the passphrase is at hand. A vault smaller than the other slot
+    // grows to match it.
+    try {
+      if (CRYPTO.iterationsOf(res.rec) < CRYPTO.ITERATIONS) {
+        await this.changePassphrase(res.rec.hasPassphrase ? passphrase : '');
+      } else if (await this._otherSize() > res.rec.ciphertext.length - 16) {
+        await this.save();
+      }
+    } catch (e) { /* retried at the next unlock */ }
+  },
 
-    // Try each slot; the first one that decrypts wins. Randomise order so
-    // there's no timing tell about which slot is "main."
+  async unlock(passphrase) {
+    if (await dbGetKey(DB_KEY_LEGACY)) await dbGet();
+    // Try each slot; the first one that decrypts wins. The order is random
+    // and a wrong passphrase always costs two derivations, so timing does not
+    // reveal which slot is the main vault.
     const order = Math.random() < 0.5 ? ['slot0', 'slot1'] : ['slot1', 'slot0'];
     for (const slotKey of order) {
       const res = await this._tryUnlockSlot(slotKey, passphrase);
-      if (res) {
-        this.key = res.key;
-        this.data = res.data;
-        this.hasPassphrase = res.rec.hasPassphrase;
-        this.activeSlot = slotKey;
-        this._persistSessionKey();
-        return true;
-      }
+      if (res) { await this._open(slotKey, res, passphrase); return true; }
     }
     return false;
   },
 
+  // A vault without a passphrase opens without asking.
   async tryAutoUnlock() {
-    // No-passphrase single-slot fast path
+    if (await dbGetKey(DB_KEY_LEGACY)) await dbGet();
     for (const slotKey of DB_SLOTS) {
       const rec = await dbGetKey(slotKey);
       if (rec && !rec.hasPassphrase) {
-        const ok = await this._tryUnlockSlot(slotKey, '');
-        if (ok) {
-          this.key = ok.key; this.data = ok.data;
-          this.hasPassphrase = false; this.activeSlot = slotKey;
-          return true;
-        }
-      }
-    }
-    // Session key restore — stored alongside the slot name so we unlock the
-    // same vault we had open before.
-    const stored = sessionStorage.getItem('lunar.sk');
-    const slotName = sessionStorage.getItem('lunar.sk.slot');
-    if (stored && slotName) {
-      try {
-        const rec = await dbGetKey(slotName);
-        if (!rec) throw new Error('slot gone');
-        const rawKey = Uint8Array.from(atob(stored), c => c.charCodeAt(0));
-        const key = await crypto.subtle.importKey(
-          'raw', rawKey,
-          { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
-        );
-        const plain = await CRYPTO.decrypt(key, rec.iv, rec.ciphertext);
-        this.data = JSON.parse(plain);
-        this.key = key;
-        this.hasPassphrase = true;
-        this.activeSlot = slotName;
-        return true;
-      } catch (e) {
-        sessionStorage.removeItem('lunar.sk');
-        sessionStorage.removeItem('lunar.sk.slot');
+        const res = await this._tryUnlockSlot(slotKey, '');
+        if (res) { await this._open(slotKey, res, ''); return true; }
       }
     }
     return false;
   },
 
-  async _persistSessionKey() {
-    if (!this.hasPassphrase) return;
-    if (!this.data?.settings?.rememberSession) {
-      sessionStorage.removeItem('lunar.sk');
-      sessionStorage.removeItem('lunar.sk.slot');
-      return;
-    }
+  save() {
+    return this._enqueue(async () => {
+      if (!this.key || !this.data) throw new Error('not unlocked');
+      const cur = await dbGetKey(this.activeSlot);
+      if (!cur) throw new Error('vault record missing');
+      const rec = await this._encryptRecord(this.key, cur.salt, CRYPTO.iterationsOf(cur), cur.hasPassphrase, this.data, await this._otherSize());
+      await dbPutKey(this.activeSlot, rec);
+      await this._syncDummy(rec);
+    });
+  },
+
+  changePassphrase(newPass) {
+    return this._enqueue(async () => {
+      const hasPass = newPass.length > 0;
+      const salt = CRYPTO.randomSalt();
+      const key = await CRYPTO.deriveKey(hasPass ? newPass : CRYPTO.NO_PASS_CONSTANT, salt);
+      const rec = await this._encryptRecord(key, salt, CRYPTO.ITERATIONS, hasPass, this.data, await this._otherSize());
+      await dbPutKey(this.activeSlot, rec);
+      this.key = key;
+      this.hasPassphrase = hasPass;
+      await this._syncDummy(rec);
+    });
+  },
+
+  // True when the passphrase opens the other slot. Used to refuse a
+  // passphrase that both vaults would share.
+  async passphraseOpensOtherSlot(passphrase) {
+    if (!passphrase) return false;
+    const rec = await dbGetKey(this.otherSlot());
+    if (!rec) return false;
     try {
-      const raw = await crypto.subtle.exportKey('raw', this.key);
-      const b64 = btoa(String.fromCharCode(...new Uint8Array(raw)));
-      sessionStorage.setItem('lunar.sk', b64);
-      sessionStorage.setItem('lunar.sk.slot', this.activeSlot);
+      const key = await CRYPTO.deriveKey(passphrase, rec.salt, CRYPTO.iterationsOf(rec));
+      await CRYPTO.decrypt(key, rec.iv, rec.ciphertext);
+      return true;
     } catch (e) {
-      // extractable=false — cannot persist, re-derive on unlock instead.
+      return false;
     }
   },
 
-  async save() {
-    if (!this.key || !this.data) throw new Error('not unlocked');
-    const rec = await dbGetKey(this.activeSlot);
-    const iv = crypto.getRandomValues(new Uint8Array(CRYPTO.IV_LEN));
-    const plaintext = JSON.stringify(this.data);
-    const data = new TextEncoder().encode(plaintext);
-    const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, this.key, data);
-    await dbPutKey(this.activeSlot, {
-      version: 1,
-      hasPassphrase: rec.hasPassphrase,
-      salt: rec.salt,
-      iv,
-      ciphertext: new Uint8Array(cipher),
-    });
-  },
-
-  async changePassphrase(newPass, newHint) {
-    const newSalt = CRYPTO.randomSalt();
-    const hasPass = newPass.length > 0;
-    const newKey = await CRYPTO.deriveKey(
-      hasPass ? newPass : CRYPTO.NO_PASS_CONSTANT, newSalt
-    );
-    if (newHint != null) this.data.settings.passphraseHint = newHint || null;
-    const plaintext = JSON.stringify(this.data);
-    const iv = crypto.getRandomValues(new Uint8Array(CRYPTO.IV_LEN));
-    const data = new TextEncoder().encode(plaintext);
-    const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, newKey, data);
-    await dbPutKey(this.activeSlot, {
-      version: 1,
-      hasPassphrase: hasPass,
-      salt: newSalt, iv,
-      ciphertext: new Uint8Array(cipher),
-    });
-    this.key = newKey;
-    this.hasPassphrase = hasPass;
-    sessionStorage.removeItem('lunar.sk');
-    sessionStorage.removeItem('lunar.sk.slot');
-  },
-
-  // Write a decoy vault into the non-active slot.
-  async setupDecoy(passphrase, decoyData) {
-    if (!this.activeSlot) throw new Error('not unlocked');
-    if (!this.data?.settings?._isPrimary) throw new Error('only primary can manage decoy');
-    const other = this.activeSlot === 'slot0' ? 'slot1' : 'slot0';
+  // Write a second vault into the other slot. Only the main vault, with a
+  // passphrase, can do this.
+  async setupDecoy(passphrase) {
+    if (!this.isPrimary() || !this.hasPassphrase) throw new Error('only a main vault with a passphrase can add a second vault');
+    const cur = await dbGetKey(this.activeSlot);
+    const decoyData = newData();
+    decoyData.settings._isPrimary = false;
+    decoyData.settings._mirrorDecoy = true;
+    decoyData.settings.medicalDisclaimerAcknowledged = true;
     const salt = CRYPTO.randomSalt();
     const key = await CRYPTO.deriveKey(passphrase, salt);
-    decoyData.settings._isPrimary = false;
-    const plaintext = JSON.stringify(decoyData);
-    const { iv, ciphertext } = await CRYPTO.encrypt(key, plaintext);
-    await dbPutKey(other, {
-      version: 1,
-      hasPassphrase: true,
-      salt, iv, ciphertext,
-    });
-  },
-
-  // Is the decoy slot a real encrypted vault, or a dummy? We can only
-  // distinguish by trying to decrypt with the supplied passphrase during
-  // setup. Before that, all we can say is "another slot exists, we don't
-  // know if it's a decoy or a dummy."
-  async decoyState() {
-    if (!this.activeSlot) return 'unknown';
-    // This state is only meaningful to the primary vault.
-    if (!this.data?.settings?._isPrimary) return 'unknown';
-    // We track whether a decoy has been configured via a flag in the primary.
-    return this.data.settings._hasDecoy ? 'configured' : 'none';
-  },
-
-  async markDecoyConfigured(yes) {
-    if (!this.data?.settings?._isPrimary) return;
-    this.data.settings._hasDecoy = !!yes;
+    const rec = await this._encryptRecord(key, salt, CRYPTO.ITERATIONS, true, decoyData, cur.ciphertext.length - 16);
+    await this._enqueue(() => dbPutKey(this.otherSlot(), rec));
+    this.data.settings._hasDecoy = true;
     await this.save();
   },
 
   async removeDecoy() {
-    if (!this.activeSlot) throw new Error('not unlocked');
-    if (!this.data?.settings?._isPrimary) throw new Error('only primary can manage decoy');
-    const other = this.activeSlot === 'slot0' ? 'slot1' : 'slot0';
-    // Overwrite with a fresh dummy of similar shape.
-    const approxLen = JSON.stringify(this.data).length;
-    await dbPutKey(other, createDummySlot(approxLen));
-    await this.markDecoyConfigured(false);
+    if (!this.isPrimary()) throw new Error('only the main vault can remove the second vault');
+    this.data.settings._hasDecoy = false;
+    await this.save(); // _syncDummy overwrites the other slot with random bytes
   },
 
   lock() {
     this.key = null;
     this.data = null;
     this.activeSlot = null;
-    sessionStorage.removeItem('lunar.sk');
-    sessionStorage.removeItem('lunar.sk.slot');
   },
 
+  // From the main vault, delete everything on the device. From the second
+  // vault, delete only that vault, so the main vault survives.
   async wipe() {
-    await dbClear();
+    if (this.isPrimary()) {
+      await this._enqueue(() => dbClear());
+    } else {
+      const cur = await dbGetKey(this.activeSlot);
+      await this._enqueue(() => dbPutKey(this.activeSlot, createDummySlot(cur.ciphertext.length - 16, true)));
+    }
     this.lock();
   },
 };
@@ -953,7 +984,6 @@ function newData() {
   return {
     version: 1,
     settings: {
-      passphraseHint: null,
       tabTitle: 'Lunar',
       language: 'en',
       theme: 'default',
@@ -963,7 +993,7 @@ function newData() {
       customFields: [],
       medicalDisclaimerAcknowledged: false,
       firstRunCompletedAt: new Date().toISOString(),
-      rememberSession: false,
+      lockAfterMinutes: 5,
       predictionModel: 'moving-avg',
     },
     days: {},
@@ -1002,25 +1032,30 @@ function daysBetween(a, b) {
 }
 function todayYmd() { return ymd(new Date()); }
 
-// Derive cycles from days{}. A cycle starts on the first flowing day after a non-flowing day
-// (or the very first flow day ever). endDate is the day before the next cycle start.
+// Derive cycles from days{}. A cycle starts on the first bleeding day (light,
+// medium or heavy) of a period. endDate is the day before the next cycle start.
 function deriveCycles(days) {
   const entries = Object.entries(days)
     .filter(([_, d]) => d)
     .sort(([a], [b]) => a.localeCompare(b));
   if (entries.length === 0) return [];
 
-  const flowDays = new Set(entries.filter(([_, d]) => d.flow && d.flow !== 'none').map(([k]) => k));
-  if (flowDays.size === 0) return [];
+  // Spotting never starts a cycle. A bleeding day within PERIOD_SPAN_DAYS of
+  // the current period's start belongs to that period, so a day left unlogged
+  // in the middle of a period does not split it.
+  const PERIOD_SPAN_DAYS = 10;
+  const bleedDays = entries
+    .filter(([_, d]) => d.flow && d.flow !== 'none' && d.flow !== 'spotting')
+    .map(([k]) => k);
+  if (bleedDays.length === 0) return [];
 
-  const sortedFlow = [...flowDays].sort();
   const starts = [];
-  let prev = null;
-  for (const k of sortedFlow) {
-    if (!prev) { starts.push(k); prev = k; continue; }
-    const gap = daysBetween(prev, k);
-    if (gap > 1) starts.push(k);
-    prev = k;
+  const lastBleed = {}; // period start -> last bleeding day of that period
+  for (const k of bleedDays) {
+    const cur = starts[starts.length - 1];
+    if (cur && daysBetween(cur, k) < PERIOD_SPAN_DAYS) { lastBleed[cur] = k; continue; }
+    starts.push(k);
+    lastBleed[k] = k;
   }
 
   // Cycles outside this clinical range are excluded from statistics (mean,
@@ -1043,12 +1078,7 @@ function deriveCycles(days) {
     const startDate = starts[i];
     const nextStart = starts[i + 1] || null;
     const endDate = nextStart ? ymd(addDays(parseYmd(nextStart), -1)) : null;
-    let periodLen = 0;
-    let cur = startDate;
-    while (flowDays.has(cur)) {
-      periodLen++;
-      cur = ymd(addDays(parseYmd(cur), 1));
-    }
+    const periodLen = daysBetween(startDate, lastBleed[startDate]) + 1;
     const rawLength = endDate ? daysBetween(startDate, nextStart) : null;
     const implausible = rawLength != null && (rawLength < MIN_PLAUSIBLE_CYCLE_DAYS || rawLength > MAX_PLAUSIBLE_CYCLE_DAYS);
     const lengthDays = implausible ? null : rawLength;
@@ -1110,8 +1140,9 @@ function buildPredictionOutput(last, mean, sd, halfWindow, basedOn, model) {
   const windowStart = ymd(addDays(parseYmd(last.startDate), center - halfWindow));
   const windowEnd = ymd(addDays(parseYmd(last.startDate), center + halfWindow));
   const ovulationEst = ymd(addDays(parseYmd(nextStart), -14));
-  const fertileStart = ymd(addDays(parseYmd(ovulationEst), -3));
-  const fertileEnd = ymd(addDays(parseYmd(ovulationEst), 3));
+  // The 5 days before ovulation plus the day itself, as the Reference text says.
+  const fertileStart = ymd(addDays(parseYmd(ovulationEst), -5));
+  const fertileEnd = ymd(addDays(parseYmd(ovulationEst), 1));
   return {
     nextStart, windowStart, windowEnd,
     meanLen: mean, sd, halfWindow,
@@ -1202,11 +1233,33 @@ const state = {
   calMonth: null, // Date, first of month
   dayDetail: null, // ymd string
 };
+let pendingNoteFlush = null; // saves a note still waiting on its typing pause
 
-function save() {
+// Every change goes through save(). A failed write shows a message instead of
+// leaving the screen showing a change that is not on disk. It resolves to
+// true when the write succeeded.
+async function save() {
+  if (!Vault.data) return false;
   Vault.data.cycles = deriveCycles(Vault.data.days);
-  return Vault.save();
+  try {
+    await Vault.save();
+    return true;
+  } catch (e) {
+    console.error(e);
+    toast(t('errors.save_failed'));
+    return false;
+  }
 }
+
+// Any other failure that nothing caught also reaches the person.
+window.addEventListener('unhandledrejection', e => {
+  console.error(e.reason);
+  toast(t('errors.unexpected'));
+});
+window.addEventListener('error', e => {
+  console.error(e.error || e.message);
+  toast(t('errors.unexpected'));
+});
 
 function toast(msg) {
   const t = document.getElementById('toast');
@@ -1404,17 +1457,23 @@ function renderDayEditor(dateStr, day) {
 
   // Notes
   container.appendChild(h('label', { style: 'margin-top:14px' }, t('day.notes')));
+  // Notes save 600 ms after the last keystroke, and at once when the app goes
+  // to the background, so a note typed just before switching apps is kept.
+  let noteTimer = null;
+  const saveNote = async () => {
+    clearTimeout(noteTimer); noteTimer = null;
+    if ((day.notes || '') === ta.value && Vault.data.days[dateStr] === day) return;
+    day.notes = ta.value;
+    Vault.data.days[dateStr] = day;
+    if (await save()) toast(t('day.saved'));
+  };
   const ta = h('textarea', {
     placeholder: t('day.notes_placeholder'),
     'aria-label': t('day.notes'),
-    oninput: () => { day.notes = ta.value; },
-    onchange: async () => {
-      day.notes = ta.value;
-      Vault.data.days[dateStr] = day;
-      await save();
-      toast(t('day.saved'));
-    },
+    oninput: () => { clearTimeout(noteTimer); noteTimer = setTimeout(saveNote, 600); },
+    onblur: saveNote,
   });
+  pendingNoteFlush = () => { if (noteTimer) saveNote(); };
   ta.value = day.notes || '';
   container.appendChild(ta);
 
@@ -1727,7 +1786,7 @@ function renderSettings() {
   });
   langCard.appendChild(sel);
   langCard.appendChild(h('p', { class: 'mute-small', style: 'margin-top:8px' }, t('settings.language_note')));
-  root.appendChild(langCard);
+  if (LOCALE_META.length > 1) root.appendChild(langCard);
 
   // Prediction model
   const predCard = h('div', { class: 'card' });
@@ -1792,26 +1851,34 @@ function renderSettings() {
   qhCard.appendChild(h('p', { class: 'mute-small' }, t('settings.quickhide_help')));
   root.appendChild(qhCard);
 
-  // Decoy vault — only visible from the primary vault
-  if (s._isPrimary) {
+  // Decoy vault. The card is drawn the same way in both vaults, so its
+  // presence does not tell which vault is open. Inside the second vault the
+  // card reflects a flag kept in that vault (_mirrorDecoy), and its buttons
+  // change only that flag: they never touch the other slot, which holds the
+  // main vault.
+  {
     const decoyCard = h('div', { class: 'card' });
     decoyCard.appendChild(h('h3', {}, t('decoy.title')));
     decoyCard.appendChild(h('p', { class: 'mute-small' }, t('decoy.help')));
-    decoyCard.appendChild(h('p', { class: 'warn' }, t('decoy.warning')));
-    const isConfigured = !!s._hasDecoy;
+    const isConfigured = s._isPrimary ? !!s._hasDecoy : s._mirrorDecoy !== false;
     decoyCard.appendChild(h('p', { class: 'mute-small' }, isConfigured ? t('decoy.status_on') : t('decoy.status_off')));
-    const dRow = h('div', { class: 'row' });
-    dRow.appendChild(h('button', { onclick: () => openDecoyModal(isConfigured) },
-      isConfigured ? t('decoy.reset_btn') : t('decoy.set_btn')));
-    if (isConfigured) {
-      dRow.appendChild(h('button', { class: 'danger', onclick: async () => {
-        if (!confirm(t('decoy.remove_confirm'))) return;
-        await Vault.removeDecoy();
-        toast(t('decoy.removed'));
-        render();
-      }}, t('decoy.remove_btn')));
+    if (!Vault.hasPassphrase) {
+      decoyCard.appendChild(h('p', { class: 'mute-small' }, t('decoy.needs_pass')));
+    } else {
+      const dRow = h('div', { class: 'row' });
+      dRow.appendChild(h('button', { onclick: () => openDecoyModal(isConfigured) },
+        isConfigured ? t('decoy.reset_btn') : t('decoy.set_btn')));
+      if (isConfigured) {
+        dRow.appendChild(h('button', { class: 'danger', onclick: async () => {
+          if (!confirm(t('decoy.remove_confirm'))) return;
+          if (s._isPrimary) await Vault.removeDecoy();
+          else { s._mirrorDecoy = false; await save(); }
+          toast(t('decoy.removed'));
+          render();
+        }}, t('decoy.remove_btn')));
+      }
+      decoyCard.appendChild(dRow);
     }
-    decoyCard.appendChild(dRow);
     root.appendChild(decoyCard);
   }
 
@@ -1838,11 +1905,29 @@ function renderSettings() {
   remCard.appendChild(leadInput);
   root.appendChild(remCard);
 
-  // Session
-  const sessCard = h('div', { class: 'card' });
-  sessCard.appendChild(h('h3', {}, t('settings.session')));
-  sessCard.appendChild(h('button', { onclick: () => { Vault.lock(); render(); } }, t('settings.lock_now')));
-  root.appendChild(sessCard);
+  // Locking — only meaningful with a passphrase
+  if (Vault.hasPassphrase) {
+    const sessCard = h('div', { class: 'card' });
+    sessCard.appendChild(h('h3', {}, t('settings.session')));
+    sessCard.appendChild(h('p', { class: 'mute-small' }, t('settings.lock_after_help')));
+    const lockSel = h('select', { 'aria-label': t('settings.lock_after') });
+    const cur = s.lockAfterMinutes ?? 5;
+    [[0, t('settings.lock_0')], [1, t('settings.lock_1')], [5, t('settings.lock_5')],
+     [15, t('settings.lock_15')], [60, t('settings.lock_60')]].forEach(([v, l]) => {
+      const opt = h('option', { value: String(v) }, l);
+      if (v === cur) opt.setAttribute('selected', '');
+      lockSel.appendChild(opt);
+    });
+    lockSel.addEventListener('change', async () => {
+      s.lockAfterMinutes = Number(lockSel.value);
+      await save();
+    });
+    sessCard.appendChild(lockSel);
+    sessCard.appendChild(h('div', { class: 'row', style: 'margin-top:10px' }, [
+      h('button', { onclick: lockNow }, t('settings.lock_now')),
+    ]));
+    root.appendChild(sessCard);
+  }
 
   // Import
   const importCard = h('div', { class: 'card' });
@@ -1857,7 +1942,7 @@ function renderSettings() {
   exportCard.appendChild(h('p', { class: 'mute-small' }, t('settings.backup_help')));
   exportCard.appendChild(h('div', { class: 'row' }, [
     h('button', { onclick: exportEncrypted }, t('settings.backup_enc')),
-    h('button', { onclick: importEncrypted }, t('settings.backup_restore')),
+    h('button', { onclick: () => openRestore('vault') }, t('settings.backup_restore')),
   ]));
   exportCard.appendChild(h('div', { class: 'row', style: 'margin-top:8px' }, [
     h('button', { class: 'ghost', onclick: exportPlaintextConfirm }, t('settings.backup_plain')),
@@ -1892,6 +1977,13 @@ function renderSettings() {
   aboutCard.appendChild(h('p', { class: 'mute-small' }, t('settings.disclaimer')));
   root.appendChild(aboutCard);
 
+  // Cards people use often come first; set-once options follow.
+  const order = ['settings.passphrase', 'settings.session', 'settings.backup', 'settings.import_title',
+    'settings.reminders', 'settings.print_title', 'settings.prediction', 'settings.theme', 'settings.language',
+    'settings.tabtitle', 'settings.quickhide', 'decoy.title', 'settings.delete_title', 'reference.title', 'settings.about']
+    .map(k => t(k));
+  const rank = c => { const i = order.indexOf(c.querySelector('h3')?.textContent); return i < 0 ? order.length : i; };
+  [...root.children].sort((a, b) => rank(a) - rank(b)).forEach(c => root.appendChild(c));
   return root;
 }
 
@@ -1935,33 +2027,48 @@ function modal(node) {
   document.body.appendChild(bd);
 }
 
+// Shows a busy label on a button while a slow step (key derivation) runs.
+async function busy(btn, label, fn) {
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = label;
+  try { return await fn(); }
+  finally { btn.disabled = false; btn.textContent = old; }
+}
+
+function showErr(el, msg) { el.textContent = msg; el.classList.remove('hidden'); }
+
 function openPassphraseModal() {
   modal(close => {
+    const s = Vault.data.settings;
+    // A blank passphrase is refused while two vaults exist: a vault without a
+    // passphrase opens by itself and would hide the other one.
+    const blankAllowed = s._isPrimary ? !s._hasDecoy : false;
     const box = h('div');
     box.appendChild(h('h2', { style: 'margin-top:0' }, Vault.hasPassphrase ? t('pass_modal.title_change') : t('pass_modal.title_set')));
     box.appendChild(h('p', { class: 'warn' }, t('pass_modal.warn')));
-    const np = h('input', { type: 'password', placeholder: t('pass_modal.new') });
-    const np2 = h('input', { type: 'password', placeholder: t('pass_modal.confirm'), style: 'margin-top:8px' });
-    const hint = h('input', { type: 'text', placeholder: t('pass_modal.hint'), style: 'margin-top:8px' });
+    const np = h('input', { type: 'password', placeholder: t('pass_modal.new'), autocomplete: 'new-password' });
+    const np2 = h('input', { type: 'password', placeholder: t('pass_modal.confirm'), style: 'margin-top:8px', autocomplete: 'new-password' });
     box.appendChild(np);
     box.appendChild(np2);
-    box.appendChild(hint);
+    if (Vault.hasPassphrase && blankAllowed) box.appendChild(h('p', { class: 'mute-small' }, t('pass_modal.blank_removes')));
     const err = h('p', { class: 'danger hidden', style: 'margin-top:8px' }, '');
     box.appendChild(err);
-    const row = h('div', { class: 'row', style: 'margin-top:12px; justify-content: flex-end' }, [
+    const saveBtn = h('button', { class: 'primary' }, t('modal.save'));
+    saveBtn.addEventListener('click', () => busy(saveBtn, t('general.working'), async () => {
+      if (np.value !== np2.value) return showErr(err, t('pass_modal.err_mismatch'));
+      if (np.value.length === 0 && !blankAllowed) return showErr(err, t('pass_modal.err_required'));
+      if (np.value.length > 0 && np.value.length < 6) return showErr(err, t('pass_modal.err_short'));
+      if (await Vault.passphraseOpensOtherSlot(np.value)) return showErr(err, t('pass_modal.err_taken'));
+      try { await Vault.changePassphrase(np.value); }
+      catch (e) { console.error(e); return showErr(err, t('errors.save_failed')); }
+      close();
+      toast(t('pass_modal.updated'));
+      render();
+    }));
+    box.appendChild(h('div', { class: 'row', style: 'margin-top:12px; justify-content: flex-end' }, [
       h('button', { onclick: close }, t('modal.cancel')),
-      h('button', { class: 'primary', onclick: async () => {
-        if (np.value !== np2.value) { err.textContent = t('pass_modal.err_mismatch'); err.classList.remove('hidden'); return; }
-        if (np.value.length > 0 && np.value.length < 6) { err.textContent = t('pass_modal.err_short'); err.classList.remove('hidden'); return; }
-        await Vault.changePassphrase(np.value, hint.value);
-        Vault.data.settings.passphraseHint = hint.value || null;
-        await save();
-        close();
-        toast(t('pass_modal.updated'));
-        render();
-      }}, t('modal.save')),
-    ]);
-    box.appendChild(row);
+      saveBtn,
+    ]));
     return box;
   });
 }
@@ -1971,37 +2078,34 @@ function openDecoyModal(isReset) {
     const box = h('div');
     box.appendChild(h('h2', { style: 'margin-top:0' }, isReset ? t('decoy.reset_modal_title') : t('decoy.modal_title')));
     box.appendChild(h('p', { class: 'warn' }, t('decoy.warning')));
-    const pp = h('input', { type: 'password', placeholder: t('decoy.pass_placeholder') });
-    const pp2 = h('input', { type: 'password', placeholder: t('decoy.confirm_placeholder'), style: 'margin-top:8px' });
+    const pp = h('input', { type: 'password', placeholder: t('decoy.pass_placeholder'), autocomplete: 'new-password' });
+    const pp2 = h('input', { type: 'password', placeholder: t('decoy.confirm_placeholder'), style: 'margin-top:8px', autocomplete: 'new-password' });
     box.appendChild(pp);
     box.appendChild(pp2);
     const err = h('p', { class: 'danger hidden', style: 'margin-top:8px' }, '');
     box.appendChild(err);
+    const saveBtn = h('button', { class: 'primary' }, t('modal.save'));
+    saveBtn.addEventListener('click', () => busy(saveBtn, t('general.working'), async () => {
+      if (pp.value.length < 6) return showErr(err, t('firstrun.err_short'));
+      if (pp.value !== pp2.value) return showErr(err, t('firstrun.err_mismatch'));
+      // The second vault's passphrase must differ from this vault's.
+      const cur = await dbGetKey(Vault.activeSlot);
+      try {
+        const k = await CRYPTO.deriveKey(pp.value, cur.salt, CRYPTO.iterationsOf(cur));
+        await CRYPTO.decrypt(k, cur.iv, cur.ciphertext);
+        return showErr(err, t('decoy.err_same'));
+      } catch (e) { /* expected: it does not open this vault */ }
+      try {
+        if (Vault.isPrimary()) await Vault.setupDecoy(pp.value);
+        else { Vault.data.settings._mirrorDecoy = true; if (!(await save())) return; }
+      } catch (e) { console.error(e); return showErr(err, t('errors.save_failed')); }
+      close();
+      toast(isReset ? t('decoy.reset_done') : t('decoy.created'));
+      render();
+    }));
     box.appendChild(h('div', { class: 'row', style: 'justify-content:flex-end; margin-top:12px' }, [
       h('button', { onclick: close }, t('modal.cancel')),
-      h('button', { class: 'primary', onclick: async () => {
-        if (pp.value.length < 6) { err.textContent = t('firstrun.err_short'); err.classList.remove('hidden'); return; }
-        if (pp.value !== pp2.value) { err.textContent = t('firstrun.err_mismatch'); err.classList.remove('hidden'); return; }
-        // Reject using the same passphrase as the primary. We can't detect
-        // that directly (we don't store the primary passphrase), but we CAN
-        // try deriving with the primary's salt and checking for decrypt. If
-        // the primary record uses the new candidate, we refuse.
-        const primaryRec = await dbGetKey(Vault.activeSlot);
-        try {
-          const testKey = await CRYPTO.deriveKey(pp.value, primaryRec.salt);
-          await CRYPTO.decrypt(testKey, primaryRec.iv, primaryRec.ciphertext);
-          err.textContent = t('decoy.err_same'); err.classList.remove('hidden');
-          return;
-        } catch (e) {
-          // Expected — means the passphrase does NOT unlock the primary, good.
-        }
-        const decoyData = newData();
-        await Vault.setupDecoy(pp.value, decoyData);
-        await Vault.markDecoyConfigured(true);
-        close();
-        toast(isReset ? t('decoy.reset_done') : t('decoy.created'));
-        render();
-      }}, t('modal.save')),
+      saveBtn,
     ]));
     return box;
   });
@@ -2033,87 +2137,130 @@ function openDeleteModal() {
 // Export / import
 // ---------------------------------------------------------------------------
 async function exportEncrypted() {
-  // Export only the currently-active slot so a user unlocked as the decoy
-  // never accidentally exports the primary vault.
-  const rec = Vault.activeSlot ? await dbGetKey(Vault.activeSlot) : await dbGet();
-  if (!rec) return;
-  // Serialise TypedArrays as base64
-  const toB64 = u8 => btoa(String.fromCharCode(...u8));
-  const payload = {
-    app: 'lunar',
-    version: 1,
-    exportedAt: new Date().toISOString(),
-    hasPassphrase: rec.hasPassphrase,
-    hint: rec.hint,
-    salt: toB64(rec.salt),
-    iv: toB64(rec.iv),
-    ciphertext: toB64(rec.ciphertext),
-  };
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/octet-stream' });
-  downloadBlob(blob, `lunar-backup-${todayYmd()}.lunar`);
+  // Export only the open slot, so a person in the second vault never exports
+  // the main vault.
+  try {
+    const rec = await dbGetKey(Vault.activeSlot);
+    if (!rec) throw new Error('no vault record');
+    const payload = {
+      app: 'lunar',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      hasPassphrase: rec.hasPassphrase,
+      iterations: CRYPTO.iterationsOf(rec),
+      salt: bytesToB64(rec.salt),
+      iv: bytesToB64(rec.iv),
+      ciphertext: bytesToB64(rec.ciphertext),
+    };
+    const blob = new Blob([JSON.stringify(payload)], { type: 'application/octet-stream' });
+    downloadBlob(blob, `lunar-backup-${todayYmd()}.lunar`);
+  } catch (e) {
+    console.error(e);
+    toast(t('errors.export_failed'));
+  }
 }
 
-function importEncrypted() {
-  const input = h('input', { type: 'file', accept: '.lunar,application/json,application/octet-stream' });
-  input.onchange = async () => {
-    const f = input.files[0]; if (!f) return;
-    try {
-      const text = await f.text();
-      const payload = JSON.parse(text);
-      if (payload.app !== 'lunar') throw new Error('not a Lunar backup');
-      const fromB64 = b => Uint8Array.from(atob(b), c => c.charCodeAt(0));
-      const rec = {
-        version: 1,
-        hasPassphrase: !!payload.hasPassphrase,
-        hint: payload.hint || null,
-        salt: fromB64(payload.salt),
-        iv: fromB64(payload.iv),
-        ciphertext: fromB64(payload.ciphertext),
-      };
-      if (!rec.hasPassphrase) {
-        const key = await CRYPTO.deriveKey(CRYPTO.NO_PASS_CONSTANT, rec.salt);
-        try {
-          const plain = await CRYPTO.decrypt(key, rec.iv, rec.ciphertext);
-          JSON.parse(plain);
-          await dbPutKey(Vault.activeSlot || 'slot0', rec);
-          location.reload();
-          return;
-        } catch (e) {
-          toast(t('errors.corrupt_backup'));
-          return;
-        }
-      }
-      modal(close => {
-        const box = h('div');
-        box.appendChild(h('h2', { style: 'margin-top:0' }, t('unlock.restore')));
-        if (rec.hint) box.appendChild(h('p', { class: 'mute-small' }, t('unlock.hint_prefix', { hint: rec.hint })));
-        const pp = h('input', { type: 'password', placeholder: t('unlock.placeholder') });
-        box.appendChild(pp);
-        const err = h('p', { class: 'danger hidden' }, '');
-        box.appendChild(err);
-        box.appendChild(h('div', { class: 'row', style: 'justify-content:flex-end; margin-top:12px' }, [
-          h('button', { onclick: close }, t('modal.cancel')),
-          h('button', { class: 'primary', onclick: async () => {
-            const key = await CRYPTO.deriveKey(pp.value, rec.salt);
-            try {
-              const plain = await CRYPTO.decrypt(key, rec.iv, rec.ciphertext);
-              JSON.parse(plain);
-              await dbPutKey(Vault.activeSlot || 'slot0', rec);
-              close();
-              location.reload();
-            } catch (e) {
-              err.textContent = t('errors.wrong_pass');
-              err.classList.remove('hidden');
-            }
-          }}, t('unlock.btn')),
-        ]));
-        return box;
-      });
-    } catch (e) {
-      toast(t('errors.bad_backup'));
-    }
-  };
+// Opens the system file picker. The input is attached to the page before the
+// click, because some WebKit versions do not report a file chosen through an
+// input that is not in the document.
+function pickFile(accept, onFile) {
+  const input = h('input', { type: 'file', accept, style: 'display:none' });
+  input.addEventListener('change', () => {
+    const f = input.files[0];
+    input.remove();
+    if (f) onFile(f);
+  });
+  document.body.appendChild(input);
   input.click();
+}
+
+function parseBackup(text) {
+  const payload = JSON.parse(text);
+  if (payload.app !== 'lunar') throw new Error('not a Lunar backup');
+  return {
+    version: 1,
+    iterations: payload.iterations || CRYPTO.LEGACY_ITERATIONS,
+    hasPassphrase: !!payload.hasPassphrase,
+    salt: b64ToBytes(payload.salt),
+    iv: b64ToBytes(payload.iv),
+    ciphertext: b64ToBytes(payload.ciphertext),
+  };
+}
+
+// Restore a backup.
+//   scope 'vault'  — from Settings: replaces the open vault only. The other
+//                    vault, if any, is untouched.
+//   scope 'device' — from the unlock or first-run screen: replaces everything
+//                    on this device, including any second vault.
+// Nothing is written until the person confirms, and the backup's passphrase
+// has opened it.
+function openRestore(scope) {
+  pickFile('.lunar,application/json,application/octet-stream', async f => {
+    let rec;
+    try { rec = parseBackup(await f.text()); }
+    catch (e) { toast(t('errors.bad_backup')); return; }
+    modal(close => {
+      const box = h('div');
+      box.appendChild(h('h2', { style: 'margin-top:0' }, t('restore.title')));
+      box.appendChild(h('p', {}, scope === 'vault' ? t('restore.replaces_vault') : t('restore.replaces_device')));
+      if (scope === 'vault') {
+        box.appendChild(h('div', { class: 'row', style: 'margin-bottom:12px' }, [
+          h('button', { class: 'ghost', onclick: exportEncrypted }, t('restore.backup_first')),
+        ]));
+      }
+      let pp = null;
+      if (rec.hasPassphrase) {
+        box.appendChild(h('p', { class: 'mute-small' }, t('restore.pass_note')));
+        pp = h('input', { type: 'password', placeholder: t('restore.pass_placeholder'), autocomplete: 'current-password' });
+        box.appendChild(pp);
+      }
+      const err = h('p', { class: 'danger hidden', style: 'margin-top:8px' }, '');
+      box.appendChild(err);
+      const go = h('button', { class: 'danger' }, t('restore.btn'));
+      go.addEventListener('click', () => busy(go, t('general.working'), async () => {
+        const pass = rec.hasPassphrase ? pp.value : CRYPTO.NO_PASS_CONSTANT;
+        let key, data;
+        try {
+          key = await CRYPTO.deriveKey(pass, rec.salt, rec.iterations);
+          data = JSON.parse(await CRYPTO.decrypt(key, rec.iv, rec.ciphertext));
+        } catch (e) {
+          return showErr(err, rec.hasPassphrase ? t('errors.wrong_pass') : t('errors.corrupt_backup'));
+        }
+        if (scope === 'vault' && !rec.hasPassphrase && (!Vault.isPrimary() || Vault.data.settings._hasDecoy)) {
+          return showErr(err, t('restore.needs_pass'));
+        }
+        try {
+          if (scope === 'vault') {
+            // Keep this slot's role: the backup may come from the other vault.
+            const keep = Vault.data.settings;
+            data.settings._isPrimary = keep._isPrimary;
+            data.settings._hasDecoy = keep._hasDecoy;
+            data.settings._mirrorDecoy = keep._mirrorDecoy;
+            const out = await Vault._encryptRecord(key, rec.salt, rec.iterations, rec.hasPassphrase, data, await Vault._otherSize());
+            await Vault._enqueue(() => dbPutKey(Vault.activeSlot, out));
+          } else {
+            data.settings._isPrimary = true;
+            data.settings._hasDecoy = false;
+            delete data.settings._mirrorDecoy;
+            const out = await Vault._encryptRecord(key, rec.salt, rec.iterations, rec.hasPassphrase, data);
+            await dbClear();
+            await dbPutKey('slot0', out);
+            await dbPutKey('slot1', createDummySlot(out.ciphertext.length - 16, rec.hasPassphrase));
+          }
+        } catch (e) {
+          console.error(e);
+          return showErr(err, t('errors.save_failed'));
+        }
+        close();
+        location.reload();
+      }));
+      box.appendChild(h('div', { class: 'row', style: 'justify-content:flex-end; margin-top:12px' }, [
+        h('button', { onclick: close }, t('modal.cancel')),
+        go,
+      ]));
+      return box;
+    });
+  });
 }
 
 function exportPlaintextConfirm() {
@@ -2144,6 +2291,24 @@ function downloadBlob(blob, name) {
 // ---------------------------------------------------------------------------
 // First-run and unlock
 // ---------------------------------------------------------------------------
+// Everything that happens once a vault is open, whichever way it was opened.
+function enterApp() {
+  I18N.set(Vault.data.settings.language || 'en');
+  applyTheme(Vault.data.settings.theme);
+  state.view = 'today';
+  render();
+  scheduleReminders();
+}
+
+function lockNow() {
+  pendingNoteFlush?.();
+  QuickHide.hide();
+  document.querySelectorAll('.modal-backdrop').forEach(m => m.remove());
+  Vault.lock();
+  clearInterval(Reminders.timer);
+  renderUnlock();
+}
+
 function renderFirstRun() {
   const root = document.getElementById('root');
   root.innerHTML = '';
@@ -2152,107 +2317,95 @@ function renderFirstRun() {
   fr.appendChild(h('p', { class: 'muted' }, t('app.tagline')));
 
   const b1 = h('div', { class: 'block' });
-  b1.appendChild(h('h3', {}, t('firstrun.does_title')));
   b1.appendChild(h('p', {}, t('firstrun.does_body')));
+  b1.appendChild(h('p', {}, t('firstrun.doesnot_body')));
   fr.appendChild(b1);
-
-  const b2 = h('div', { class: 'block' });
-  b2.appendChild(h('h3', {}, t('firstrun.doesnot_title')));
-  b2.appendChild(h('p', {}, t('firstrun.doesnot_body')));
-  fr.appendChild(b2);
-
-  const b3 = h('div', { class: 'block warn-block' });
-  b3.appendChild(h('h3', {}, t('firstrun.tradeoff_title')));
-  b3.appendChild(h('p', {}, t('firstrun.tradeoff_body')));
-  fr.appendChild(b3);
 
   const b4 = h('div', { class: 'block' });
   b4.appendChild(h('h3', {}, t('firstrun.pass_title')));
   b4.appendChild(h('p', {}, t('firstrun.pass_body')));
-  const pp1 = h('input', { type: 'password', placeholder: t('firstrun.pass_placeholder') });
-  const pp2 = h('input', { type: 'password', placeholder: t('firstrun.pass_confirm'), style: 'margin-top:8px' });
-  const hint = h('input', { type: 'text', placeholder: t('firstrun.pass_hint'), style: 'margin-top:8px' });
-  b4.appendChild(pp1); b4.appendChild(pp2); b4.appendChild(hint);
+  const pp1 = h('input', { type: 'password', placeholder: t('firstrun.pass_placeholder'), autocomplete: 'new-password' });
+  const pp2 = h('input', { type: 'password', placeholder: t('firstrun.pass_confirm'), style: 'margin-top:8px', autocomplete: 'new-password' });
+  b4.appendChild(pp1); b4.appendChild(pp2);
   fr.appendChild(b4);
 
-  const b5 = h('div', { class: 'block' });
-  b5.appendChild(h('h3', {}, t('firstrun.notmedical_title')));
-  b5.appendChild(h('p', {}, t('firstrun.notmedical_body')));
+  const b5 = h('div', { class: 'block warn-block' });
+  b5.appendChild(h('p', {}, t('firstrun.tradeoff_body')));
+  b5.appendChild(h('p', { class: 'mute-small' }, t('firstrun.notmedical_body')));
   fr.appendChild(b5);
 
   const err = h('p', { class: 'danger hidden' }, '');
   fr.appendChild(err);
 
-  const btnrow = h('div', { class: 'btnrow' });
   let pendingImport = null;
-
-  btnrow.appendChild(h('button', { class: 'primary', onclick: async () => {
-    if (pp1.value.length < 6) { err.textContent = t('firstrun.err_short'); err.classList.remove('hidden'); return; }
-    if (pp1.value !== pp2.value) { err.textContent = t('firstrun.err_mismatch'); err.classList.remove('hidden'); return; }
+  const start = async (passphrase) => {
     const data = newData();
-    data.settings.passphraseHint = hint.value || null;
     data.settings.medicalDisclaimerAcknowledged = true;
-    await Vault.setup(pp1.value, hint.value, data);
-    if (pendingImport) {
-      applyImport(pendingImport.days, false);
-      await save();
+    try {
+      await Vault.setup(passphrase, data);
+      if (pendingImport) { applyImport(pendingImport.days, false); await save(); }
+    } catch (e) {
+      console.error(e);
+      return showErr(err, t('errors.save_failed'));
     }
-    state.view = 'today';
-    applyTheme(Vault.data.settings.theme);
-    render();
-  }}, t('firstrun.btn_setpass')));
-  btnrow.appendChild(h('button', { onclick: () => {
-    openImportPicker(result => {
-      pendingImport = result;
-      const note = h('p', { class: 'mute-small', style: 'margin-top:6px' },
-        t('firstrun.import_ready', { n: Object.keys(result.days).length, source: result.source }));
-      b4.appendChild(note);
-    });
-  }}, t('firstrun.btn_import')));
-  btnrow.appendChild(h('button', { onclick: async () => {
+    enterApp();
+  };
+
+  const btnrow = h('div', { class: 'btnrow' });
+  const goBtn = h('button', { class: 'primary' }, t('firstrun.btn_setpass'));
+  goBtn.addEventListener('click', () => busy(goBtn, t('general.working'), async () => {
+    if (pp1.value.length < 6) return showErr(err, t('firstrun.err_short'));
+    if (pp1.value !== pp2.value) return showErr(err, t('firstrun.err_mismatch'));
+    await start(pp1.value);
+  }));
+  pp2.addEventListener('keydown', e => { if (e.key === 'Enter') goBtn.click(); });
+  btnrow.appendChild(goBtn);
+  const noPassBtn = h('button', {}, t('firstrun.btn_nopass'));
+  noPassBtn.addEventListener('click', () => {
     if (!confirm(t('firstrun.nopass_confirm'))) return;
-    const data = newData();
-    data.settings.medicalDisclaimerAcknowledged = true;
-    await Vault.setup('', null, data);
-    state.view = 'today';
-    applyTheme(Vault.data.settings.theme);
-    render();
-  }}, t('firstrun.btn_nopass')));
+    busy(noPassBtn, t('general.working'), () => start(''));
+  });
+  btnrow.appendChild(noPassBtn);
   fr.appendChild(btnrow);
 
+  const more = h('div', { class: 'row', style: 'margin-top:14px; justify-content:center; flex-wrap:wrap' });
+  more.appendChild(h('button', { class: 'ghost', onclick: () => {
+    openImportPicker(result => {
+      pendingImport = result;
+      b4.appendChild(h('p', { class: 'mute-small', style: 'margin-top:6px' },
+        t('firstrun.import_ready', { n: Object.keys(result.days).length, source: result.source })));
+    });
+  }}, t('firstrun.btn_import')));
+  more.appendChild(h('button', { class: 'ghost', onclick: () => openRestore('device') }, t('firstrun.btn_restore')));
+  fr.appendChild(more);
+
+  // No automatic focus here: on a phone it opens the keyboard over the
+  // explanation the person has not read yet.
   root.appendChild(fr);
 }
 
 function renderUnlock(errMsg) {
   const root = document.getElementById('root');
   root.innerHTML = '';
+  document.title = t('app.title');
   const u = h('div', { class: 'unlock' });
   u.appendChild(h('h1', {}, t('app.title')));
   u.appendChild(h('p', { class: 'muted' }, t('unlock.prompt')));
-  const pp = h('input', { type: 'password', placeholder: t('unlock.placeholder'), 'aria-label': t('unlock.placeholder') });
+  const pp = h('input', { type: 'password', placeholder: t('unlock.placeholder'), 'aria-label': t('unlock.placeholder'), autocomplete: 'current-password' });
   u.appendChild(pp);
-
-  dbGet().then(rec => {
-    if (rec?.hint) {
-      const hintEl = h('div', { class: 'hint' }, t('unlock.hint_prefix', { hint: rec.hint }));
-      u.insertBefore(hintEl, pp.nextSibling);
-    }
-  });
-
-  if (errMsg) u.appendChild(h('p', { class: 'danger' }, errMsg));
+  const err = h('p', { class: errMsg ? 'danger' : 'danger hidden' }, errMsg || '');
+  u.appendChild(err);
   const btn = h('button', { class: 'primary', style: 'width:100%; margin-top:8px' }, t('unlock.btn'));
-  btn.addEventListener('click', async () => {
-    const ok = await Vault.unlock(pp.value);
-    if (ok) { state.view = 'today'; applyTheme(Vault.data.settings.theme); render(); }
-    else renderUnlock(t('unlock.err'));
-  });
+  btn.addEventListener('click', () => busy(btn, t('unlock.working'), async () => {
+    if (!pp.value) { pp.focus(); return; }
+    if (await Vault.unlock(pp.value)) enterApp();
+    else { showErr(err, t('unlock.err')); pp.select(); }
+  }));
   pp.addEventListener('keydown', e => { if (e.key === 'Enter') btn.click(); });
   u.appendChild(btn);
 
   const helperRow = h('div', { class: 'row', style: 'margin-top:20px; justify-content:center' });
-  helperRow.appendChild(h('button', { class: 'ghost', onclick: () => {
-    if (confirm(t('unlock.restore_confirm'))) importEncrypted();
-  }}, t('unlock.restore')));
+  helperRow.appendChild(h('button', { class: 'ghost', onclick: () => openRestore('device') }, t('unlock.restore')));
   u.appendChild(helperRow);
 
   root.appendChild(u);
@@ -2269,23 +2422,19 @@ function normaliseFlow(raw) {
   if (raw == null) return null;
   const s = String(raw).toLowerCase().trim();
   if (!s) return null;
-  if (s.includes('none') || s === 'no' || s === '0') return 'none';
+  if (s.includes('none') || s === 'no' || s === '0' || s === 'false') return 'none';
   if (s.includes('spot')) return 'spotting';
-  if (s.includes('unspecified') || s === 'yes' || s === '1') return 'light';
+  if (s.includes('unspecified') || s === 'yes' || s === '1' || s === 'true') return 'light';
   if (s.includes('light')) return 'light';
   if (s.includes('medium') || s.includes('moderate') || s.includes('normal')) return 'medium';
   if (s.includes('heavy')) return 'heavy';
   return null;
 }
 
-// Apple Health export.xml: large file. Use regex over the stringified content to avoid
-// DOMParser OOM on 50MB+ exports. We pull only MenstrualFlow + IntermenstrualBleeding records.
-function parseAppleHealth(xmlText) {
-  const days = {};
-  const warnings = [];
-  let flowCount = 0, spotCount = 0;
-
-  // MenstrualFlow records
+// Apple Health export.xml can be hundreds of megabytes. It is read in pieces
+// (parseAppleHealthFile), and each piece is scanned with a regex for the two
+// record types Lunar uses, so the whole file is never held in memory.
+function scanAppleHealth(xmlText, acc) {
   const flowRe = /<Record\b[^>]*type="HKCategoryTypeIdentifierMenstrualFlow"[^>]*\/?>/g;
   let m;
   while ((m = flowRe.exec(xmlText)) !== null) {
@@ -2297,12 +2446,11 @@ function parseAppleHealth(xmlText) {
     if (!dateStr) continue;
     const flow = normaliseFlow(valueMatch ? valueMatch[1].replace('HKCategoryValueMenstrualFlow', '') : 'unspecified');
     if (!flow) continue;
-    days[dateStr] = days[dateStr] || {};
+    acc.days[dateStr] = acc.days[dateStr] || {};
     // Keep the highest severity on the same day if multiple records exist
-    days[dateStr].flow = mergeFlow(days[dateStr].flow, flow);
-    flowCount++;
+    acc.days[dateStr].flow = mergeFlow(acc.days[dateStr].flow, flow);
+    acc.flowCount++;
   }
-
   // IntermenstrualBleeding -> spotting
   const spotRe = /<Record\b[^>]*type="HKCategoryTypeIdentifierIntermenstrualBleeding"[^>]*\/?>/g;
   while ((m = spotRe.exec(xmlText)) !== null) {
@@ -2310,15 +2458,42 @@ function parseAppleHealth(xmlText) {
     if (!startMatch) continue;
     const dateStr = parseAppleDate(startMatch[1]);
     if (!dateStr) continue;
-    days[dateStr] = days[dateStr] || {};
-    days[dateStr].flow = mergeFlow(days[dateStr].flow, 'spotting');
-    spotCount++;
+    acc.days[dateStr] = acc.days[dateStr] || {};
+    acc.days[dateStr].flow = mergeFlow(acc.days[dateStr].flow, 'spotting');
+    acc.spotCount++;
   }
+}
 
-  if (flowCount === 0 && spotCount === 0) {
+function appleHealthResult(acc) {
+  const warnings = [];
+  if (acc.flowCount === 0 && acc.spotCount === 0) {
     warnings.push('No menstrual flow records found in this file. Confirm you exported from Apple Health as export.xml (unzipped).');
   }
-  return { days, source: 'Apple Health', warnings, counts: { flow: flowCount, spotting: spotCount } };
+  return { days: acc.days, source: 'Apple Health', warnings, counts: { flow: acc.flowCount, spotting: acc.spotCount } };
+}
+
+function parseAppleHealth(xmlText) {
+  const acc = { days: {}, flowCount: 0, spotCount: 0 };
+  scanAppleHealth(xmlText, acc);
+  return appleHealthResult(acc);
+}
+
+// Reads the file 4 MB at a time. A record can straddle two pieces, so the text
+// after the last '>' of each piece is carried into the next one.
+async function parseAppleHealthFile(file) {
+  const acc = { days: {}, flowCount: 0, spotCount: 0 };
+  const CHUNK = 4 * 1024 * 1024;
+  const dec = new TextDecoder();
+  let carry = '';
+  for (let pos = 0; pos < file.size; pos += CHUNK) {
+    const buf = await file.slice(pos, pos + CHUNK).arrayBuffer();
+    const text = carry + dec.decode(buf, { stream: pos + CHUNK < file.size });
+    const cut = text.lastIndexOf('>') + 1;
+    scanAppleHealth(text.slice(0, cut), acc);
+    carry = text.slice(cut);
+  }
+  scanAppleHealth(carry, acc);
+  return appleHealthResult(acc);
 }
 
 // Apple Health dates look like "2024-01-15 07:30:00 -0800". We take the date portion
@@ -2355,15 +2530,16 @@ function parseFlo(jsonText) {
     return { days, source: 'Flo', warnings, counts: { flow: 0 } };
   }
 
+  const dateOf = row => row && typeof row === 'object' ? (row.date || row.day || row.logDate || row.startDate) : null;
+  const order = slashOrder(rows.map(dateOf));
   let count = 0;
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
-    const dateRaw = row.date || row.day || row.logDate || row.startDate;
-    const dateStr = normaliseDate(dateRaw);
+    const dateStr = normaliseDate(dateOf(row), order);
     if (!dateStr) continue;
     const d = days[dateStr] || {};
 
-    const flow = normaliseFlow(row.period_intensity || row.intensity || row.flow || row.period);
+    const flow = normaliseFlow(row.period_intensity ?? row.intensity ?? row.flow ?? row.period);
     if (flow) { d.flow = mergeFlow(d.flow, flow); count++; }
 
     if (Array.isArray(row.symptoms) && row.symptoms.length) {
@@ -2399,16 +2575,19 @@ function parseClue(csvText) {
     warnings.push('No "day" or "date" column found.');
     return { days, source: 'Clue', warnings, counts: { flow: 0 } };
   }
+  const order = slashOrder(rows.slice(1).map(r => r[dayCol]));
   let count = 0;
   for (let i = 1; i < rows.length; i++) {
     const row = rows[i];
-    const dateStr = normaliseDate(row[dayCol]);
+    const dateStr = normaliseDate(row[dayCol], order);
     if (!dateStr) continue;
-    const d = days[dateStr] || {};
     const intensity = intensityCol >= 0 ? row[intensityCol] : (periodCol >= 0 ? row[periodCol] : null);
     const flow = normaliseFlow(intensity);
-    if (flow) { d.flow = mergeFlow(d.flow, flow); count++; }
-    days[dateStr] = d;
+    // Only days with a recorded flow are kept; a row per calendar day with no
+    // period would otherwise add thousands of empty days.
+    if (!flow || flow === 'none') continue;
+    days[dateStr] = { flow: mergeFlow(days[dateStr]?.flow, flow) };
+    count++;
   }
   if (count === 0) warnings.push('No period-flow entries recognised. Confirm this is a Clue CSV export.');
   return { days, source: 'Clue', warnings, counts: { flow: count } };
@@ -2436,19 +2615,42 @@ function parseCsv(text) {
   return rows;
 }
 
-function normaliseDate(raw) {
+// Slash dates are ambiguous: 05/03/2024 is 5 March or 3 May. One file uses
+// one order, so it is decided from all of the file's dates: a first number
+// above 12 means day first, a second number above 12 means month first. When
+// every date is ambiguous, the device's region decides.
+function slashOrder(values) {
+  let dmy = false, mdy = false;
+  for (const v of values) {
+    const m = String(v ?? '').trim().match(/^(\d{1,2})\/(\d{1,2})\/\d{4}/);
+    if (!m) continue;
+    if (Number(m[1]) > 12) dmy = true;
+    if (Number(m[2]) > 12) mdy = true;
+  }
+  if (dmy !== mdy) return dmy ? 'dmy' : 'mdy';
+  const region = (navigator.language || 'en-US').split('-')[1] || '';
+  return ['US', 'PH', 'CA', 'FM', 'MH', 'PW'].includes(region.toUpperCase()) ? 'mdy' : 'dmy';
+}
+
+function validYmd(y, m, d) {
+  const dt = new Date(Number(y), Number(m) - 1, Number(d));
+  if (dt.getFullYear() !== Number(y) || dt.getMonth() !== Number(m) - 1 || dt.getDate() !== Number(d)) return null;
+  return ymd(dt);
+}
+
+function normaliseDate(raw, order = 'mdy') {
   if (raw == null) return null;
   const s = String(raw).trim();
   if (!s) return null;
   // ISO or YYYY-MM-DD
   let m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
-  // MM/DD/YYYY
+  if (m) return validYmd(m[1], m[2], m[3]);
+  // DD/MM/YYYY or MM/DD/YYYY, by the file's order
   m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
-  if (m) return `${m[3]}-${m[1].padStart(2,'0')}-${m[2].padStart(2,'0')}`;
+  if (m) return order === 'dmy' ? validYmd(m[3], m[2], m[1]) : validYmd(m[3], m[1], m[2]);
   // DD.MM.YYYY
   m = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})/);
-  if (m) return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
+  if (m) return validYmd(m[3], m[2], m[1]);
   // Unix epoch
   if (/^\d{10,13}$/.test(s)) {
     const ms = s.length === 10 ? Number(s) * 1000 : Number(s);
@@ -2513,7 +2715,7 @@ function openImportPicker(onStarted) {
     box.appendChild(h('h2', { style: 'margin-top:0' }, t('import.title')));
     box.appendChild(h('p', { class: 'mute-small' }, t('import.body')));
     const opts = [
-      { id: 'apple', label: t('import.apple'), accept: '.xml,text/xml,application/xml', parser: parseAppleHealth },
+      { id: 'apple', label: t('import.apple'), accept: '.xml,text/xml,application/xml', fileParser: parseAppleHealthFile },
       { id: 'flo', label: t('import.flo'), accept: '.json,application/json', parser: parseFlo },
       { id: 'clue', label: t('import.clue'), accept: '.csv,text/csv', parser: parseClue },
     ];
@@ -2533,19 +2735,16 @@ function openImportPicker(onStarted) {
 }
 
 function pickAndParseFile(opt, onStarted) {
-  const input = h('input', { type: 'file', accept: opt.accept });
-  input.onchange = async () => {
-    const f = input.files[0]; if (!f) return;
+  pickFile(opt.accept, async f => {
     toast(t('import.reading', { name: f.name }));
     try {
-      const text = await f.text();
-      const result = opt.parser(text);
+      const result = opt.fileParser ? await opt.fileParser(f) : opt.parser(await f.text());
       showImportPreview(result, onStarted);
     } catch (e) {
+      console.error(e);
       toast(t('import.read_fail'));
     }
-  };
-  input.click();
+  });
 }
 
 function showImportPreview(result, onStarted) {
@@ -2708,8 +2907,8 @@ function applyTheme(theme) {
 }
 
 // ---------------------------------------------------------------------------
-// Quick-hide — Escape or long-press → blur overlay. Tap to reveal, or require
-// passphrase if the vault has one.
+// Quick-hide — Escape or long-press → blur overlay. Tap to reveal. The
+// overlay is for a glance over the shoulder; locking is the auto-lock's job.
 // ---------------------------------------------------------------------------
 const QuickHide = {
   overlayEl: null,
@@ -2720,19 +2919,10 @@ const QuickHide = {
     this.active = true;
     const ov = h('div', { id: 'hideOverlay', role: 'dialog', 'aria-label': t('quickhide.message') });
     ov.appendChild(h('div', { class: 'badge' }));
-    ov.appendChild(h('div', { class: 'msg' },
-      Vault.hasPassphrase ? t('quickhide.message_locked') : t('quickhide.message')));
-    ov.addEventListener('click', () => this.tryReveal());
+    ov.appendChild(h('div', { class: 'msg' }, t('quickhide.message')));
+    ov.addEventListener('click', () => this.hide());
     this.overlayEl = ov;
     document.body.appendChild(ov);
-  },
-
-  async tryReveal() {
-    if (!Vault.hasPassphrase) { this.hide(); return; }
-    // Lock the vault and require passphrase re-entry
-    Vault.lock();
-    this.hide();
-    renderUnlock();
   },
 
   hide() {
@@ -2751,7 +2941,7 @@ const QuickHide = {
     const start = (e) => {
       if (!Vault.data || this.active) return;
       if (e.target.closest('button,input,textarea,select,a,[role="button"],[contenteditable]')) return;
-      pressTimer = setTimeout(() => this.show(), 500);
+      pressTimer = setTimeout(() => this.show(), 700);
     };
     const cancel = () => { if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } };
     document.addEventListener('touchstart', start, { passive: true });
@@ -2852,43 +3042,68 @@ function scheduleReminders() { Reminders.schedule(); }
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
+// Auto-lock. The time the app went to the background is recorded, and the
+// vault locks on return when the chosen delay has passed. A timer alone is
+// not enough: a phone pauses a background app's timers, so a timer set on hide
+// may never fire. The timer still covers a desktop tab left in the background.
+const AutoLock = {
+  hiddenAt: null,
+  timer: null,
+  delayMs() { return (Vault.data?.settings?.lockAfterMinutes ?? 5) * 60 * 1000; },
+  onHide() {
+    pendingNoteFlush?.();
+    if (!Vault.data || !Vault.hasPassphrase) return;
+    this.hiddenAt = Date.now();
+    clearTimeout(this.timer);
+    const d = this.delayMs();
+    if (d === 0) { lockNow(); return; }
+    this.timer = setTimeout(() => { if (Vault.data) lockNow(); }, d);
+  },
+  onShow() {
+    clearTimeout(this.timer);
+    if (this.hiddenAt != null && Vault.data && Vault.hasPassphrase &&
+        Date.now() - this.hiddenAt >= this.delayMs()) lockNow();
+    this.hiddenAt = null;
+  },
+  bind() {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') this.onHide(); else this.onShow();
+    });
+    // The packaged app also gets Capacitor's pause and resume events.
+    document.addEventListener('pause', () => this.onHide());
+    document.addEventListener('resume', () => this.onShow());
+  },
+};
+
 (async function boot() {
   I18N.set('en');
   QuickHide.bind();
+  AutoLock.bind();
 
   if (!window.crypto?.subtle) {
     document.getElementById('root').innerHTML =
       `<div class="app"><div class="card"><h1>${t('app.title')}</h1><p>${t('errors.no_crypto')}</p></div></div>`;
     return;
   }
-  const exists = await Vault.exists();
-  if (!exists) {
+  // Ask the browser not to clear this site's storage. Without it, Safari may
+  // delete a website's data after 7 days without a visit.
+  navigator.storage?.persist?.().catch(() => {});
+
+  // The packaged app keeps a second copy of the vault records in its own
+  // files. If the web view's storage was cleared, put them back first.
+  if (!(await Vault.exists()) && window.lunarMirror?.restore) {
+    try {
+      const recs = await window.lunarMirror.restore();
+      for (const [k, r] of Object.entries(recs || {})) if (DB_SLOTS.includes(k)) await dbWrite(st => st.put(r, k));
+    } catch (e) { console.error(e); }
+  }
+
+  if (!(await Vault.exists())) {
     renderFirstRun();
     return;
   }
-  const auto = await Vault.tryAutoUnlock();
-  if (auto) {
-    I18N.set(Vault.data.settings.language || 'en');
-    applyTheme(Vault.data.settings.theme);
-    state.view = 'today';
-    render();
-    scheduleReminders();
-  } else {
-    renderUnlock();
-  }
-
-  // Lock on hide — privacy default
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden' && Vault.hasPassphrase) {
-      clearTimeout(window._lunarLockT);
-      window._lunarLockT = setTimeout(() => {
-        Vault.lock();
-        renderUnlock();
-      }, 5 * 60 * 1000);
-    } else {
-      clearTimeout(window._lunarLockT);
-    }
-  });
+  if (await Vault.tryAutoUnlock()) enterApp();
+  else renderUnlock();
 })();
 </script>
 </body>

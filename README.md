@@ -27,16 +27,16 @@ Web Crypto requires a secure origin, so `localhost` and any HTTPS deploy work. `
 
 ## Encryption
 
-- **Key derivation:** PBKDF2-SHA256, 250,000 iterations, 16-byte random salt stored alongside the ciphertext.
+- **Key derivation:** PBKDF2-SHA256, 600,000 iterations, 16-byte random salt stored alongside the ciphertext. Records made with the earlier 250,000 are re-keyed at the next unlock.
 - **Cipher:** AES-GCM, 256-bit, fresh 12-byte random IV per write.
-- **What is encrypted:** the entire serialised data blob. IndexedDB stores only `{salt, iv, ciphertext, version, hasPassphrase}`. Nothing in plaintext, including settings.
-- **Session handling:** the derived key lives in memory only. Auto-lock after 5 minutes while the tab is hidden (if a passphrase is set).
+- **What is encrypted:** the entire serialised data blob. IndexedDB stores only `{salt, iv, ciphertext, version, iterations, hasPassphrase}`. Nothing in plaintext, including settings. The plaintext is padded to a size bucket (64 KB, then doubling) before encryption.
+- **Session handling:** the derived key lives in memory only. With a passphrase set, Lunar locks when it has been in the background for the time chosen in Settings (immediately, 1, 5, 15 or 60 minutes; 5 by default).
 - **Passphrase reset is impossible.** If you forget it, the data is gone. Export an encrypted backup before you forget, and keep the backup somewhere safe.
 
 ## Privacy features
 
-- **Quick-hide gesture.** Press Escape or long-press anywhere for half a second. The screen blurs instantly. If you have a passphrase, tapping the overlay locks the vault and requires re-entry.
-- **Decoy vault.** Set a second passphrase that unlocks a separate, hidden vault. From the outside, the two vaults are indistinguishable. Useful in environments where you might be coerced to unlock the app. Documented as plausible deniability, not perfect secrecy — see the in-app help for limitations.
+- **Quick-hide gesture.** Press Escape or long-press anywhere for 0.7 seconds. The screen blurs instantly. Tap the overlay to show it again.
+- **Decoy vault.** Set a second passphrase that unlocks a separate, hidden vault. Both vaults are stored at the same size, with the same fields, and both show the same Settings screen. Deleting all data from the second vault removes only that vault. Useful in environments where you might be coerced to unlock the app. Documented as plausible deniability, not perfect secrecy — see the in-app help for limitations.
 - **Editable tab title and favicon.** Shown in the browser tab. Pick something neutral if you share the device.
 - **Delete all.** One button in Settings. Type DELETE to confirm. Clears every day, cycle, and setting from the device.
 

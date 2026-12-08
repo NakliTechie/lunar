@@ -18,7 +18,9 @@
 // capacitor://lunar.naklitechie.com on iOS and https://lunar.naklitechie.com on
 // Android (capacitor.config.json server.hostname and iosScheme). Changing
 // either value later would orphan every user's data, so both are fixed for
-// good. The glue also asks the web view to mark that storage persistent.
+// good. The glue also asks the web view to mark that storage persistent, and
+// keeps a second copy of the two encrypted vault records in the app's own
+// Library folder, which the web app reads back if IndexedDB is ever emptied.
 //
 // This file loads right after the app's own script, so the app's top-level
 // names (LOCALES, t, toast) exist, and the first screen is not drawn yet.
@@ -69,6 +71,57 @@
   // container, so this is a second guard, not the only one.
   if (navigator.storage && typeof navigator.storage.persist === "function") {
     navigator.storage.persist().catch(() => {});
+  }
+
+  // ——— Second copy of the vault records ———
+  // The web app calls lunarMirror.put / remove / clear after each IndexedDB
+  // write, and lunarMirror.restore at start-up when IndexedDB is empty. The
+  // records are already encrypted; the copy holds the same ciphertext.
+  // Writes run one at a time, in order.
+  if (Filesystem) {
+    const DIR = "LIBRARY";
+    const fileOf = (key) => "lunar-vault/" + key + ".json";
+    let chain = Promise.resolve();
+    const run = (fn) => (chain = chain.then(fn, fn).catch(() => {}));
+    /* global bytesToB64, b64ToBytes */
+    const encode = (rec) =>
+      JSON.stringify({
+        version: rec.version,
+        iterations: rec.iterations,
+        hasPassphrase: rec.hasPassphrase,
+        salt: bytesToB64(rec.salt),
+        iv: bytesToB64(rec.iv),
+        ciphertext: bytesToB64(rec.ciphertext),
+      });
+    const decode = (text) => {
+      const o = JSON.parse(text);
+      return { ...o, salt: b64ToBytes(o.salt), iv: b64ToBytes(o.iv), ciphertext: b64ToBytes(o.ciphertext) };
+    };
+    window.lunarMirror = {
+      put(key, rec) {
+        run(() =>
+          Filesystem.writeFile({ path: fileOf(key), data: encode(rec), directory: DIR, encoding: "utf8", recursive: true })
+        );
+      },
+      remove(key) {
+        run(() => Filesystem.deleteFile({ path: fileOf(key), directory: DIR }));
+      },
+      clear() {
+        run(() => Filesystem.rmdir({ path: "lunar-vault", directory: DIR, recursive: true }));
+      },
+      async restore() {
+        const out = {};
+        for (const key of ["slot0", "slot1"]) {
+          try {
+            const { data } = await Filesystem.readFile({ path: fileOf(key), directory: DIR, encoding: "utf8" });
+            out[key] = decode(data);
+          } catch {
+            // no copy of this slot
+          }
+        }
+        return out;
+      },
+    };
   }
 
   // ——— No zoom ———
@@ -161,18 +214,18 @@
   // ——— Saving a backup or export ———
   // The web app saves files by clicking a generated anchor with a download
   // attribute and a blob: URL. Catch that click, write the file into the app's
-  // cache, hand it to the share sheet, and delete the cached copy once the
-  // sheet closes, so no plaintext export is left behind in the app.
+  // cache and hand it to the share sheet. The cached copy is deleted at the
+  // next launch (sweepExports), not when the sheet closes: on Android the
+  // receiving app may still be reading the file after the sheet returns.
   async function saveFile(href, filename) {
     if (!Filesystem || !Share) {
       toast("Saving files is not available on this device");
       return;
     }
-    let written = null;
     try {
       const blob = await (await fetch(href)).blob();
       const text = await blob.text();
-      written = await Filesystem.writeFile({
+      const written = await Filesystem.writeFile({
         path: filename,
         data: text,
         directory: "CACHE",
@@ -183,10 +236,6 @@
       // Closing the share sheet without choosing a target is not a failure.
       const message = String((error && error.message) || error);
       if (!/cancel/i.test(message)) toast("Could not save the file");
-    } finally {
-      if (written) {
-        Filesystem.deleteFile({ path: filename, directory: "CACHE" }).catch(() => {});
-      }
     }
   }
 
@@ -228,8 +277,7 @@
     }
   }
 
-  // If the app was closed while the share sheet was open, the cached copy of
-  // an export was never deleted. Remove any left over, by their names.
+  // Remove the cached copies of earlier exports, by their names.
   function sweepExports() {
     if (!Filesystem) return;
     Filesystem.readdir({ path: "", directory: "CACHE" })
