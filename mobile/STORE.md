@@ -43,11 +43,6 @@ xcrun altool --upload-app -f $BUILD_DIR/export/App.ipa -t ios \
 Each new store build needs a higher build number: `CURRENT_PROJECT_VERSION` in the Xcode project
 and `versionCode` in `android/app/build.gradle`.
 
-## Pre-launch review gates
-
-On 8 December 2026 the owner chose to ship without the three pre-launch reviews (first-run copy, Web Crypto
-implementation, cross-browser checks) and removed the pre-launch status from the README.
-
 ## Listing copy
 
 **Name:** Lunar Pad
